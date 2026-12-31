@@ -61,7 +61,7 @@ python sdk/python/example_third_party_sensor.py
 
 ### Run Tests & Offline Key Provisioning
 ```bash
-# Run full workspace test suite (24 Rust + 2 Python SDK tests, zero Clippy warnings)
+# Run full workspace test suite (26 Rust + 2 Python SDK tests, zero Clippy warnings)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python -m unittest discover -s sdk/python -v
@@ -69,11 +69,13 @@ python -m unittest discover -s sdk/python -v
 # Provision a 24h offline Mission Key Bundle (supports --cipher chacha20 | aes256gcm | noop)
 cargo run --bin fleet-keygen -- --mission-id op-alpha --cipher aes256gcm --out logs/mission_keys.json
 
-# Launch gateway with AES-256-GCM or an offline key bundle
-cargo run --bin fleet-c2-gateway -- --bind 127.0.0.1:8080 --cipher aes256gcm --with-sim
+# Launch single-origin gateway (serves built React UI + 4 simulated DDIL drones with auto-recharge)
+cargo run --bin fleet-c2-gateway -- --bind 127.0.0.1:8080 --cipher aes256gcm --with-sim true --web-dir apps/c2-web/dist
 
-# Run standalone MAVLink v2 edge agent against PX4 SITL / ArduPilot UDP
-cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --mavlink udpout:127.0.0.1:14540 --keys logs/mission_keys.json
+# Fly real multi-drone ArduCopter SITL (2 containers on TCP 5760/5770) with explicit Zenoh router peering
+docker compose -f sim/docker-compose.sitl.yml up -d
+cargo run --bin fleet-c2-gateway -- --with-sim false --keys logs/mission_keys.json --zenoh-router --zenoh-listen tcp/0.0.0.0:7447
+cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5760 --keys logs/mission_keys.json --zenoh-connect tcp/127.0.0.1:7447
 ```
 
 ---
@@ -105,7 +107,7 @@ cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --mavlink ud
 
 ## Roadmap
 
-- **Phase 0-2 (Completed & Live):** Pure-Rust core, 4-drone DDIL simulator, ChaCha20/Ed25519 zero-trust security, CBBA self-healing, multi-drone Track Fusion with provenance, dynamic `GeoShape` No-Fly Zones, generic `POST /api/tasks`, Open Integration API, Offline AI Mission Copilot, MAVLink v2 UDP/TCP loopback driver, `NavSupervisor` simulated jamming failover, ATAK CoT XML export, and Foxglove MCAP logging.
+- **Phase 0-2 + Multi-Drone SITL (Completed & Live):** Pure-Rust core, 4-drone DDIL simulator with home-dock auto-recharge, pluggable AEAD (`ChaCha20-Poly1305` / `AES-256-GCM` / `No-Op`) + pluggable command signing (`Ed25519`), CBBA self-healing, multi-drone Track Fusion with provenance, dynamic `GeoShape` No-Fly Zones, generic `POST /api/tasks`, Open Integration API, Offline AI Mission Copilot, `Hold All` / `Stop & Reset`, verified 4-drone cross-machine **ArduCopter SITL** flight + `BASE-BRAVO` `LEASE #2` failover, `NavSupervisor` simulated jamming failover, ATAK CoT XML export, and Foxglove MCAP logging.
 - **Phase 3 (Next):** Outdoor flight validation on COTS reference hardware (Pixhawk 6C + Jetson Orin Nano + LTE/RF mesh), WebRTC/KLV ISR video streaming, and signed air-gapped A/B OTA updates.
 - **Phase 4 (Planned):** Live stereo VIO (`cuVSLAM`/`ORB-SLAM3`) and GISNav-style Terrain-Relative Navigation under real RF/GNSS jamming.
 

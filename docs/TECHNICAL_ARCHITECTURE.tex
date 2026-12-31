@@ -42,7 +42,7 @@
 \pagestyle{fancy}
 \fancyhf{}
 \fancyhead[L]{\footnotesize\color{MutedGray}\textbf{OpenFleet:} Technical Architecture \& Engineering Specification}
-\fancyhead[R]{\footnotesize\color{MutedGray}v0.3 (Apache-2.0 Open Core)}
+\fancyhead[R]{\footnotesize\color{MutedGray}v0.4 (Apache-2.0 Open Core)}
 \fancyfoot[L]{\footnotesize\color{MutedGray}Hardware-Agnostic Autonomous ISR Fleet Platform}
 \fancyfoot[R]{\footnotesize\color{MutedGray}Page \thepage}
 \renewcommand{\headrulewidth}{0.4pt}
@@ -85,9 +85,9 @@
 \noindent
 \begin{tabularx}{\linewidth}{@{}l Y l Y@{}}
 \toprule
-\textbf{Version} & 0.3 (Phases 0-2 + Security + Lattice Patterns) & \textbf{License} & Apache-2.0 Open Core + Modular Extensions \\
+\textbf{Version} & 0.4 (Phases 0-2 + Pluggable Crypto + Real SITL) & \textbf{License} & Apache-2.0 Open Core + Modular Extensions \\
 \textbf{Core Stack} & Pure Rust, Eclipse Zenoh, Protobuf v3 & \textbf{C2 Frontend} & React 19, TypeScript, MapLibre GL, Deck.gl \\
-\textbf{Crypto} & ChaCha20-Poly1305 AEAD, Ed25519 & \textbf{Interop} & MAVLink v2, ATAK CoT XML, MCAP, Python SDK \\
+\textbf{Crypto} & Pluggable AEAD (ChaCha20 / AES-256-GCM / No-Op), Ed25519 & \textbf{Interop} & MAVLink v2 (PX4/ArduPilot), ATAK CoT, MCAP, Python SDK \\
 \bottomrule
 \end{tabularx}
 
@@ -112,7 +112,7 @@ OpenFleet is structured around five foundational engineering principles designed
   \item \textbf{Brokerless Peer-to-Peer DDIL Mesh:} Traditional cloud brokers (MQTT, Kafka) fail during cellular blackouts. OpenFleet runs over \textbf{Eclipse Zenoh} using best-effort telemetry pub/sub (\texttt{CongestionControl::Drop}), reliable signed command delivery, and CRDT anti-entropy state synchronization.
   \item \textbf{Composable Entity-Component World Model:} Every aircraft, ground target, mission task, airspace actor, and charging dock is represented as a single extensible \texttt{fleet.v1.Entity} carrying optional typed components rather than rigid class hierarchies.
   \item \textbf{Decoupled Safety \& Energy Guard:} Mission planners never drive actuators unchecked. Every waypoint and flight tick passes through an auditable \texttt{SafetyEnergyGuard} enforcing 3D keep-in geofences and physics-based wind- and temperature-aware return-to-base energy reserves ($E_{\text{RTB}}$).
-  \item \textbf{Zero-Trust Offline Cryptography:} All mesh frames are authenticated and encrypted end-to-end with \textbf{ChaCha20-Poly1305 AEAD} bound to Zenoh topics as Associated Data (AAD). Every command is \textbf{Ed25519-signed} with monotonic authority lease epochs, sliding-window replay protection, and offline pre-flight key provisioning (\texttt{fleet-keygen}).
+  \item \textbf{Pluggable Zero-Trust Offline Cryptography:} All mesh frames pass through an algorithm-agile \texttt{PayloadCipher} trait (\textbf{ChaCha20-Poly1305 AEAD} default, FIPS-ready \textbf{AES-256-GCM AEAD}, or \textbf{No-Op} for hardware Type-1/MANET radios) with a 2-byte authenticated \texttt{[suite\_id || key\_epoch]} header bound to Zenoh topics as Associated Data (AAD). Every command is signed via pluggable \texttt{CommandSigner}/\texttt{CommandVerifier} traits (\textbf{Ed25519} default, extensible to ECDSA/HSM/ML-DSA) with monotonic authority lease epochs, sliding-window replay protection, and offline pre-flight key provisioning (\texttt{fleet-keygen}).
 \end{enumerate}
 
 \begin{figure}[htbp]
@@ -320,7 +320,8 @@ message SignedCommand {
   uint64 issued_at_ms = 5;           // checked against 30s ReplayGuard window
   uint64 nonce = 6;                  // unique per issuer, checked in 256-entry window
   bytes payload_bytes = 7;           // serialized CommandPayload
-  bytes ed25519_signature = 8;       // 64-byte Ed25519 signature over transcript
+  bytes ed25519_signature = 8;       // signature bytes (64-byte Ed25519 default)
+  string signature_suite = 9;        // algorithm identifier ("ed25519", extensible to HSM/PQC)
 }
 
 message CommandPayload {
@@ -380,17 +381,17 @@ Subscribe: Zenoh Sample -> AEAD Decrypt (AAD = sample.key_expr) -> Revocation Ch
 \textbf{CRDT Merge Semantics \& Partition Recovery:} Each node maintains a partition-tolerant Last-Write-Wins (LWW) CRDT \texttt{EntityStore} (\texttt{store.rs}). Incoming updates are ordered lexicographically by their Hybrid Logical Clock tuple $(\text{wall\_ms}, \text{counter}, \text{origin\_node\_id})$. Newer partial updates overwrite only populated (\texttt{Some}) components while preserving omitted (\texttt{None}) components, enabling compact delta transmissions over narrowband RF. When a partitioned aircraft regains connectivity, its local outbox reconciles in strict priority order: P0 (safety alerts, authority leases, detected tracks), P1 (search coverage bitmaps and CBBA ownership), P2 (15-30\,KB target crops), and P3 (historical trails).
 
 % ==================== SECTION 4 ====================
-\section{Zero-Trust Offline Security Architecture}
+\section{Pluggable Zero-Trust Offline Security Architecture}
 
-Because field missions operate without internet access and messages traverse untrusted RF links and airborne relay hops, OpenFleet implements five cryptographic controls in \texttt{crates/common/src/auth.rs} and \texttt{security.rs}:
+Because field missions operate without internet access, traverse untrusted RF links and airborne relay hops, and span both commercial and compliance-regulated customers, OpenFleet implements five algorithm-agile cryptographic controls in \texttt{crates/common/src/auth.rs} and \texttt{security.rs}:
 
 \begin{enumerate}
-  \item \textbf{End-to-End AEAD Payload Encryption (\texttt{MissionCipher}):} Every Zenoh Entity and Command payload is encrypted with \textbf{ChaCha20-Poly1305} using a 256-bit mission group key and a fresh 96-bit CSPRNG nonce. The exact Zenoh key expression is bound as Associated Data (AAD), blocking both ciphertext tampering and cross-topic spoofing:
+  \item \textbf{Pluggable AEAD Payload Encryption (\texttt{PayloadCipher} Trait):} Every Zenoh Entity and Command payload is encrypted through a runtime-selectable \texttt{PayloadCipher} (\texttt{--cipher chacha20|aes256gcm|noop}): \textbf{ChaCha20-Poly1305} (\texttt{0x01}, default), FIPS-ready \textbf{AES-256-GCM} (\texttt{0x02}), or \textbf{No-Op} (\texttt{0x00}, for hardware-encrypted Type-1/MANET datalinks). A 2-byte authenticated header (\texttt{[suite\_id || key\_epoch]}) is bound alongside the Zenoh topic as Associated Data (AAD), blocking ciphertext tampering, cross-topic spoofing, and suite downgrade attacks:
 \begin{lstlisting}
-Wire Frame = [ 12-byte Random Nonce || ChaCha20 Ciphertext || 16-byte Poly1305 Tag ]
-AAD        = UTF-8 bytes of Zenoh key expression (e.g., "fleet/v1/cmd/drone-1")
+Wire Frame = [ suite_id (1B) || key_epoch (1B) || 12B Nonce || Ciphertext || 16B Tag ]
+AAD        = UTF-8(Zenoh key expression) || suite_id || key_epoch
 \end{lstlisting}
-  \item \textbf{Ed25519 Signed Commands (\texttt{SignedCommand}):} Even if an intermediate airborne relay drone is compromised, it cannot forge or modify orders. Commands are signed by the active Base Station's Ed25519 key over a deterministic length-separated transcript:
+  \item \textbf{Pluggable Signed Commands (\texttt{CommandSigner} / \texttt{CommandVerifier}):} Even if an intermediate airborne relay drone is compromised, it cannot forge or modify orders. Commands are signed by the active Base Station (\texttt{Ed25519Signer} default, verified by \texttt{Ed25519KeyringVerifier}, extensible to ECDSA P-256, HSMs, or post-quantum ML-DSA via \texttt{signature\_suite}) over a deterministic length-separated transcript:
 \begin{lstlisting}
 Transcript = command_id || 0x00 || target_drone_id || 0x00 || issuer_base_id || 0x00
              || lease_epoch (u64 LE) || issued_at_ms (u64 LE) || nonce (u64 LE)
@@ -486,7 +487,9 @@ Breadth-First Search from the active Base Station yields 1-hop (\texttt{RF\_MESH
 \toprule
 \textbf{Endpoint} & \textbf{Payload / Format} & \textbf{Behavior} \\
 \midrule
-\texttt{GET /api/state} & \texttt{StateSnapshot} JSON & Live Entities, mission polygon, DDIL chaos config, RF mesh graph, event log, security status \\
+\texttt{GET /api/health} & JSON health status & Liveness check returning \texttt{\{ok, service, base\_id, entities\}} for reverse proxies and LaunchAgents \\
+\texttt{GET /api/state} & \texttt{StateSnapshot} JSON & Live Entities, mission polygon, DDIL chaos config, RF mesh graph, event log, active cipher/signature status \\
+\texttt{POST /api/demo/reset} & JSON response & Clears chaos, revocations, NFZs, and active polygon; recalls all aircraft to home docks to auto-recharge \\
 \texttt{GET /api/entities?component=...} & Filtered \texttt{Entity[]} JSON & Component-filtered queries (\texttt{drone}, \texttt{track}, \texttt{geoshape}, \texttt{air\_traffic}, \texttt{all}) \\
 \texttt{POST /api/entities/publish} & \texttt{GeoShape}/\texttt{AirTraffic}/\texttt{Track} & Open Integration API: injects external Keep-Out NFZs, ADS-B contacts, or 3rd-party tracks into AEAD Zenoh \\
 \texttt{DELETE /api/entities/\{id\}} & JSON response & Clears dynamic No-Fly Zone from CRDT store and all drones' \texttt{SafetyEnergyGuard}s \\
@@ -510,7 +513,7 @@ Breadth-First Search from the active Base Station yields 1-hop (\texttt{RF\_MESH
 \label{tab:api}
 \end{table}
 
-\textbf{MCAP Flight Recording \& Tactical UI:} All decrypted \texttt{Entity} streams are written with nanosecond timestamps to standard \textbf{MCAP} files (\texttt{logs/c2\_live\_session.mcap}) inspectable in Foxglove Studio. The React frontend (\texttt{apps/c2-web}) renders 14 synchronized GPU layers via MapLibre GL + Deck.gl (tactical grid, 200\,m RF ring, green/magenta 3D mesh edges, base marker, mission polygons, crimson Keep-Out No-Fly Zone polygons + interactive Draw No-Fly Zone tool, camera footprints, planned lanes, trails, pulsing fused track rings with multi-sensor provenance + stale decay, amber ADS-B \texttt{AirTraffic} contacts, and aircraft badges with live \texttt{TaskStatus} progress).
+{\sloppy\textbf{Single-Origin Serving, Mesh Peering \& Tactical UI:} \texttt{fleet-c2-gateway} supports \texttt{--web-dir} to serve the production React bundle directly on \texttt{/} alongside \texttt{/api/*} and \texttt{/ws}, plus explicit \texttt{--zenoh-listen}, \texttt{--zenoh-connect}, and \texttt{--zenoh-router} flags for deterministic multi-host LAN/WAN peering. All decrypted \texttt{Entity} streams are written with nanosecond timestamps to standard \textbf{MCAP} files (\texttt{logs/c2\_live\_session.mcap}) inspectable in Foxglove Studio. The React frontend (\texttt{apps/c2-web}) renders 14 synchronized GPU layers via MapLibre GL + Deck.gl (tactical grid, 200\,m RF ring, green/magenta 3D mesh edges, base marker, mission polygons, crimson Keep-Out No-Fly Zone polygons + interactive Draw No-Fly Zone tool, camera footprints, planned lanes, trails, pulsing fused track rings with multi-sensor provenance + stale decay, amber ADS-B \texttt{AirTraffic} contacts, Hold All / Stop \& Reset controls, and aircraft badges with live \texttt{TaskStatus} progress).\par}
 
 % ==================== SECTION 8 ====================
 \section{AI \& Edge Intelligence Architecture}
@@ -541,7 +544,7 @@ OpenFleet integrates AI selectively across four decoupled layers while keeping a
 
 {\sloppy
 \begin{itemize}
-  \item \textbf{Phase 3 (COTS Hardware \& ISR Media):} \texttt{MavlinkController} (MAVLink v2 over UDP/TCP) and the standalone \texttt{fleet-edge-agent} CLI are already implemented and loopback-tested behind the \texttt{FlightController} trait. Next steps cross-compile static ARM64 Linux binaries (\texttt{aarch64-unknown-linux-musl}) with Ed25519-signed air-gapped A/B OTA updates (\texttt{extensions/fleet-ota}); deploy onto a reference kit (Holybro X500 v2 + Pixhawk 6C + Jetson Orin Nano + LTE/WireGuard + Doodle Labs / Wi-Fi HaLow RF mesh); and integrate MediaMTX WebRTC/KLV video, TensorRT aerial YOLOv11 + BoT-SORT + NanoTrack (click-to-track), Remote ID pre-flight gating, and automated ADS-B In yielding for FAA Part 108 BVLOS readiness.
+  \item \textbf{Phase 3 (Real Autopilot SITL Verified $\rightarrow$ COTS Hardware \& ISR Media):} \texttt{MavlinkController} (\texttt{crates/edge-agent/src/mavlink\_fc.rs}) supports both PX4 (\texttt{OFFBOARD} setpoint pre-streaming + \texttt{MAV\_CMD\_DO\_SET\_MODE}) and ArduPilot (\texttt{MAV\_CMD\_SET\_MESSAGE\_INTERVAL} 10\,Hz telemetry negotiation, dynamic \texttt{observed\_sysid} discovery, \texttt{GUIDED} $\rightarrow$ confirmed \texttt{ARM} $\rightarrow$ \texttt{MAV\_CMD\_NAV\_TAKEOFF}, shared \texttt{GeoOrigin} ENU alignment via \texttt{HOME\_POSITION}, \texttt{COMMAND\_ACK}, \texttt{STATUSTEXT}, and \texttt{EXTENDED\_SYS\_STATE}). Multi-drone flight has been verified live across three physical networked machines: 4 real ArduCopter SITL instances (2 on Apple M4, 2 on Apple M1) commanded by Windows \texttt{BASE-ALPHA} and native ARM64 M1 \texttt{BASE-BRAVO} over an encrypted Zenoh router, including live \texttt{LEASE \#2} cross-host authority failover and cryptographic rejection of stale \texttt{LEASE \#1} commands. Next steps deploy onto a physical bench/reference kit (Pixhawk 6C + Jetson Orin Nano + LTE/RF mesh) with signed A/B OTA updates (\texttt{extensions/fleet-ota}), MediaMTX WebRTC/KLV video, and TensorRT aerial YOLOv11 detection.
   \item \textbf{Phase 4 (GPS-Denied \& Anti-Jamming, \texttt{extensions/gps-denied-trn}):} The \texttt{NavSupervisor} state machine is implemented and verified under simulated GPS jamming (failover from \texttt{GPS\_STD} $\rightarrow$ \texttt{VIO\_OPTICAL} $\rightarrow$ \texttt{TERRAIN\_MATCHED} and clean GNSS recovery). Phase 4 binds this supervisor to live PX4 \texttt{EKF2} innovation ratios, stereo VIO (\texttt{cuVSLAM} / \texttt{ORB-SLAM3}), and \textbf{GISNav}-style Terrain-Relative Navigation (matching downward imagery against onboard offline satellite tiles) to eliminate long-range drift.
 \end{itemize}
 }
@@ -549,52 +552,47 @@ OpenFleet integrates AI selectively across four decoupled layers while keeping a
 % ==================== SECTION 10 ====================
 \section{Verification Matrix \& Developer Runbook}
 
-All 15 automated Rust unit tests compile with zero warnings and pass alongside the TypeScript production build (\texttt{tsc -b \&\& vite build}), Python 3rd-party sensor SDK live test, and live browser verification of cellular blackout, 88\,m relay bridging, CBBA fault healing, geo-lease handoff, ATAK CoT export, GPS-jamming VIO/TRN failover, dynamic Keep-Out No-Fly Zones, ADS-B traffic ingestion, generic \texttt{/api/tasks}, and live compromised-drone revocation.
+All 26 automated Rust unit tests and 2 Python SDK tests compile with zero Clippy/Rustdoc warnings (\texttt{-D warnings}) alongside the TypeScript production build (\texttt{tsc -b \&\& vite build}), live browser verification of cellular blackout, 88\,m relay bridging, CBBA fault healing, geo-lease handoff, ATAK CoT export, GPS-jamming VIO/TRN failover, dynamic Keep-Out No-Fly Zones, ADS-B traffic ingestion, generic \texttt{/api/tasks}, compromised-drone revocation, and live 4-drone cross-machine ArduCopter SITL flight + \texttt{LEASE \#2} failover.
 
 \begin{table}[H]
 \centering
 \footnotesize
 \begin{tabularx}{\linewidth}{@{}l l Y@{}}
 \toprule
-\textbf{Crate} & \textbf{Unit Test} & \textbf{Verified Invariant} \\
+\textbf{Crate} & \textbf{Unit Test Group (26 Total)} & \textbf{Verified Invariants} \\
 \midrule
-\texttt{fleet-common} & \texttt{roundtrip\_enu\_wgs84} & Sub-millimeter ENU$\leftrightarrow$WGS84 conversion accuracy \\
-\texttt{fleet-common} & \texttt{crdt\_merge\_ignores\_stale\_...} & LWW HLC ordering and partial component preservation \\
-\texttt{fleet-common} & \texttt{sign\_and\_verify\_command\_...} & Ed25519 signature integrity and lease-epoch tamper rejection \\
-\texttt{fleet-common} & \texttt{aead\_encrypt\_decrypt\_...} & ChaCha20-Poly1305 bit-flip and cross-topic AAD rejection \\
-\texttt{fleet-common} & \texttt{replay\_guard\_blocks\_...} & Duplicate nonce and $>30\,\text{s}$ stale timestamp rejection \\
-\texttt{fleet-common} & \texttt{area\_search\_splits\_polygon\_...} & Energy-weighted lane allocation and altitude deconfliction \\
-\texttt{fleet-common} & \texttt{cbba\_heals\_failed\_drone\_...} & Orphaned search lane absorption by surviving peers \\
-\texttt{fleet-common} & \texttt{multi\_view\_track\_fusion\_...} & Inverse-variance triangulation, confidence boost, and \texttt{Provenance} lineage \\
-\texttt{fleet-edge-agent} & \texttt{geofence\_rejects\_...} & Hard 3D keep-in geofence and altitude ceiling enforcement \\
-\texttt{fleet-edge-agent} & \texttt{dynamic\_keep\_out\_no\_fly\_...} & Dynamic Keep-Out \texttt{GeoShape} polygon + altitude rejection in \texttt{SafetyEnergyGuard} \\
-\texttt{fleet-edge-agent} & \texttt{headwind\_requires\_more\_rtb\_...} & Physics-based wind-aware $E_{\text{RTB}}$ and $t_{\text{RTB}}$ calculation \\
-\texttt{fleet-edge-agent} & \texttt{mavlink\_udp\_loopback\_...} & Real MAVLink v2 UDP telemetry parsing, arming, and local-NED setpoints \\
-\texttt{fleet-edge-agent} & \texttt{nav\_supervisor\_detects\_...} & GPS jamming detection, VIO$\rightarrow$TRN failover, and clean GNSS recovery \\
-\texttt{fleet-net-chaos} & \texttt{airborne\_relay\_bridges\_...} & 2-hop multi-hop BFS reachability via 85\,m airborne relay \\
-\texttt{fleet-cot-bridge} & \texttt{generates\_valid\_atak\_cot\_...} & Valid ATAK CoT \texttt{<event>} XML for UAS and tracks \\
+\texttt{fleet-common} (15) & \texttt{geo}, \texttt{hlc}, \texttt{store} (4 tests) & Sub-mm ENU$\leftrightarrow$WGS84, HLC monotonicity, LWW partial CRDT merges, TTL expiration pruning \\
+\texttt{fleet-common} & \texttt{security} \& \texttt{auth} (6 tests) & Pluggable ChaCha20 / AES-256-GCM / No-Op suite isolation, AAD binding, \texttt{ReplayGuard}, \texttt{MissionKeyBundle}, pluggable Ed25519 signer/verifier \\
+\texttt{fleet-common} & \texttt{planner}, \texttt{cbba}, \texttt{fusion} (5 tests) & Energy-weighted search, perimeter patrol, polygon containment, CBBA lane healing, inverse-variance track fusion \& \texttt{Provenance} \\
+\texttt{fleet-edge-agent} (6) & \texttt{safety\_guard} (4 tests) & 3D keep-in geofence, dynamic Keep-Out \texttt{GeoShape} polygons, headwind/tailwind $E_{\text{RTB}}$, cold-weather derating \\
+\texttt{fleet-edge-agent} & \texttt{mavlink\_fc} \& \texttt{nav\_supervisor} (2 tests) & PX4 \texttt{OFFBOARD} pre-stream, ArduPilot auto-detect + \texttt{HOME\_POSITION}/\texttt{COMMAND\_ACK}, GPS-jamming VIO$\rightarrow$TRN failover \\
+\texttt{fleet-mock-sim} (1) & \texttt{takeoff\_transit\_land\_and\_perch\_...} & Kinematic physics, NaN guard, 0W propulsion perch savings, home-dock auto-recharge \\
+\texttt{fleet-net-chaos} (2) & \texttt{airborne\_relay\_...}, \texttt{cellular\_dead\_zone\_...} & 2-hop 85\,m airborne relay BFS bridging, dead-zone \& killed-node exclusion \\
+\texttt{fleet-cot-bridge} (1) & \texttt{generates\_valid\_atak\_cot\_...} & Valid ATAK CoT \texttt{<event>} XML for UAS, ADS-B, and fused tracks \\
+\texttt{fleet-c2-gateway} (1) & \texttt{unix\_secs\_to\_iso8601\_...} & Zero-dependency UTC RFC 3339 timestamp formatting for live CoT feeds \\
 \bottomrule
 \end{tabularx}
-\caption{Automated verification matrix (15/15 passing).}
+\caption{Automated Rust verification matrix (26/26 passing, plus 2/2 Python SDK tests).}
 \label{tab:tests}
 \end{table}
 
 \subsection*{Quick Developer Runbook}
 \begin{lstlisting}
-# 1. Run full workspace test suite (15/15 unit tests, zero warnings)
+# 1. Run strict lints, full workspace tests (26 Rust + 2 Python), and docs
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python -m unittest discover -s sdk/python -v
 
-# 2. Provision an offline 24h Mission Key Bundle (Ed25519 + ChaCha20-Poly1305)
-cargo run --bin fleet-keygen -- --mission-id op-alpha --out logs/mission_keys.json
+# 2. Provision an offline 24h Mission Key Bundle (chacha20 | aes256gcm | noop)
+cargo run --bin fleet-keygen -- --mission-id op-alpha --cipher aes256gcm --out logs/mission_keys.json
 
-# 3. Launch live C2 Gateway (4 DDIL drones + 2 moving targets + AEAD + ATAK CoT)
-cargo run --bin fleet-c2-gateway -- --bind 127.0.0.1:8080 --base-id base-alpha --with-sim
+# 3. Launch live C2 Gateway (serves built React UI + 4 simulated DDIL drones)
+cargo run --bin fleet-c2-gateway -- --bind 127.0.0.1:8080 --with-sim true --web-dir apps/c2-web/dist
 
-# 4. Launch Tactical C2 Web UI (http://127.0.0.1:5173/)
-cd apps/c2-web && npm install && npm run dev
-
-# 5. Inject 3rd-party Keep-Out NFZ + ADS-B helicopter via Open Integration Python SDK
-python sdk/python/example_third_party_sensor.py
+# 4. Fly real multi-drone ArduCopter SITL (2 containers on TCP 5760/5770)
+docker compose -f sim/docker-compose.sitl.yml up -d
+cargo run --bin fleet-c2-gateway -- --with-sim false --keys logs/mission_keys.json --zenoh-router --zenoh-listen tcp/0.0.0.0:7447
+cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5760 --keys logs/mission_keys.json --zenoh-connect tcp/127.0.0.1:7447
 \end{lstlisting}
 
 \end{document}
