@@ -1,8 +1,8 @@
 # OpenFleet: Technical Architecture & Engineering Specification
 
-**Version:** 0.4 (Phases 0-2 + Pluggable Security + Verified Multi-Drone ArduPilot SITL)  
+**Version:** 0.5 (Phases 0-2 + Pluggable Security + Edge Vision + BVLOS DAA/Detour/Relief + MISB ST 0601 KLV + Real SITL)  
 **License:** Apache-2.0 (Open Core) with Modular Enterprise Extensions (`extensions/`)  
-**Stack:** Pure Rust (`tokio`, `zenoh`, `prost`, `axum`, `ed25519-dalek`, `chacha20poly1305`, `aes-gcm`, `mavlink`, `mcap`) + React / TypeScript / MapLibre GL / Deck.gl + Python SDK
+**Stack:** Pure Rust (`tokio`, `zenoh`, `prost`, `axum`, `ed25519-dalek`, `chacha20poly1305`, `aes-gcm`, `mavlink`, `mcap`) + React 19 / TypeScript / MapLibre GL / Deck.gl + Python SDK & ONNX Edge Vision
 
 ---
 
@@ -85,13 +85,15 @@ flowchart LR
 | Path | Crate / Package | License Boundary | Primary Responsibility |
 | :--- | :--- | :--- | :--- |
 | `proto/fleet-proto/` | `fleet-proto` | Open Core (Apache-2.0) | Standalone Protobuf v3 schema (`entity.proto`, `command.proto`), compiled via vendored `protoc` (`protoc-bin-vendored`) |
-| `crates/common/` | `fleet-common` + `fleet-keygen` | Open Core (Apache-2.0) | WGS84↔ENU geo math, HLC, LWW CRDT `EntityStore`, polygon ISR planner, CBBA allocator, track fusion, Ed25519 auth, ChaCha20 AEAD, `ReplayGuard`, offline keygen CLI |
-| `crates/mock-sim/` | `fleet-mock-sim` | Open Core (Apache-2.0) | Pure-Rust 30-second kinematic drone physics (wind drag, climb power, LiPo voltage curve, adaptive compute/radio watts, `PerchAndStare` 0W propulsion) |
+| `crates/common/` | `fleet-common` + `fleet-keygen` | Open Core (Apache-2.0) | WGS84<->ENU geo math, HLC, LWW CRDT `EntityStore`, polygon ISR planner + 2D visibility-graph NFZ detour router, CBBA allocator, track fusion, pluggable AEAD & Ed25519 auth, `ReplayGuard`, offline keygen CLI |
+| `crates/mock-sim/` | `fleet-mock-sim` | Open Core (Apache-2.0) | Pure-Rust 30-second kinematic drone physics (wind drag, climb power, LiPo voltage curve, adaptive compute/radio watts, `PerchAndStare` 0W propulsion, home-dock auto-recharge) |
 | `crates/net-chaos/` | `fleet-net-chaos` | Open Core (Apache-2.0) | DDIL multi-bearer network simulator (cellular toggle, dead zones, altitude-boosted RF range, BFS hop calculation, fault injection) |
-| `crates/edge-agent/` | `fleet-edge-agent` + `fleet-demo` | Open Core (Apache-2.0) | `FlightController` trait, `SafetyEnergyGuard`, `McapRecorder`, `LiveEdgeAgent` (DDIL P0 buffering, Pop-Up Sync, Airborne Relay, CBBA), headless 3-drone CLI demo |
-| `crates/c2-gateway/` | `fleet-c2-gateway` | Open Core (Apache-2.0) | Axum REST/WS C2 server, Zenoh AEAD subscriber, multi-drone Track Fusion, Geo-C2 Lease Handoff (`base-alpha` ↔ `base-bravo`), MCAP live session recorder |
-| `extensions/cot-bridge/` | `fleet-cot-bridge` | Modular Extension | ATAK Cursor-on-Target (CoT) XML serializer for friendly UAS and detected ISR tracks |
-| `apps/c2-web/` | `openfleet-c2-web` | Open Core (Apache-2.0) | React 19 + TypeScript + Vite + MapLibre GL + Deck.gl dark tactical 3D map HUD |
+| `crates/edge-agent/` | `fleet-edge-agent` + `fleet-demo` | Open Core (Apache-2.0) | `FlightController` trait (MockSim + MAVLink v2), `SafetyEnergyGuard` (NFZ detour planning), `daa` (ADS-B 3D CPA yielding), `NavSupervisor`, `McapRecorder`, `LiveEdgeAgent`, headless 3-drone CLI demo |
+| `crates/c2-gateway/` | `fleet-c2-gateway` | Open Core (Apache-2.0) | Axum REST/WS C2 server, Zenoh AEAD subscriber, multi-drone Track Fusion + thumbnail storage, Zero-Gap Predictive Relief supervisor, Geo-C2 Lease Handoff, MISB KLV + CoT export, MCAP recorder |
+| `extensions/cot-bridge/` | `fleet-cot-bridge` | Modular Extension | ATAK Cursor-on-Target (CoT) XML serializer for friendly UAS, ADS-B traffic, and detected ISR tracks |
+| `extensions/misb-klv/` | `fleet-misb-klv` | Modular Extension | Zero-dependency pure-Rust MISB ST 0601.19 (STANAG 4609) KLV binary metadata packet encoder with BCC-16 checksum verification |
+| `apps/c2-web/` | `openfleet-c2-web` | Open Core (Apache-2.0) | React 19 + TypeScript + Vite + MapLibre GL + Deck.gl dark tactical 3D map HUD with Edge Vision Snapshot & MISB KLV modals |
+| `perception/` | `perception/` | Open Core (Apache-2.0) | ONNX Runtime YOLOv8/v11 object detector, WGS84 ray-cast geo-projection, IoU multi-object tracker, and compact JPEG thumbnail sidecar |
 | `sdk/python/` | `openfleet_sdk.py` | Open Core (Apache-2.0) | Zero-dependency Python SDK for custom AI detectors, trackers, and mission scripting |
 
 ---
@@ -189,7 +191,8 @@ sequenceDiagram
 
 ### 5.1 Decoupled Safety & Energy Guard (`crates/edge-agent/src/safety_guard.rs`)
 All mission waypoints and periodic flight ticks are supervised by `SafetyEnergyGuard`:
-- **3D Keep-In Geofence & Dynamic Keep-Out No-Fly Zones (`Geofence3d` + `KeepOutZone`):** Rejects out-of-bounds horizontal coordinates, altitude ceiling violations (`[0m, 120m]` default), and any waypoint intersecting replicated `GeoShape` Keep-Out airspace volumes (`SafetyViolation::InsideKeepOutZone`) prior to flight controller execution.
+- **3D Keep-In Geofence, Dynamic Keep-Out NFZs & 2D Visibility-Graph Detour Routing (`Geofence3d` + `KeepOutZone` + `route_around_keep_out_zones`):** Rejects out-of-bounds coordinates, altitude ceiling violations (`[0m, 120m]` default), and waypoints inside replicated `GeoShape` Keep-Out volumes (`SafetyViolation::InsideKeepOutZone`). When a direct transit segment crosses a Keep-Out polygon, `SafetyEnergyGuard::plan_safe_path` inflates the polygon outward by a safety clearance margin (`expand_polygon_2d`) and runs a visibility-graph + Dijkstra shortest detour (`crates/common/src/planner.rs`) queued into `LiveEdgeAgent::detour_queue` so aircraft curve smoothly around the restricted airspace without clipping corners.
+- **Automated ADS-B Detect-and-Avoid (DAA) Yielding (`crates/edge-agent/src/daa.rs`):** Continuously evaluates 3D Closest Point of Approach (CPA) against all replicated `AirTraffic` contacts (manned helicopters / GA aircraft). When predicted horizontal separation falls below the well-clear threshold (`180m` horizontal, `60m` vertical, `35s` lookahead), `LiveEdgeAgent` automatically enters `ActiveBehavior::DaaYield`, executing a right-of-way lateral break perpendicular to the intruder track plus a controlled descent, and seamlessly resumes its prior search/track task once the intruder clears.
 - **Physics-Based Wind- & Temperature-Aware Return Energy (`evaluate_energy`):**
   Let $\vec{u} = \frac{\vec{p}_{\text{home}} - \vec{p}_{\text{drone}}}{\|\vec{p}_{\text{home}} - \vec{p}_{\text{drone}}\|}$ be the unit return vector and $\vec{w} = (w_E, w_N)$ the live wind vector.
   1. Tailwind component along return path: $v_{\text{tail}} = \vec{w} \cdot \vec{u}$ (negative for headwind).
@@ -217,12 +220,14 @@ Simulated in `crates/mock-sim/src/lib.rs` and controlled by `PowerMode`:
 - **Area Search (`plan_area_search`):** Projects the WGS84 mission polygon to local ENU, generates scanline-clipped parallel sweep lanes at `lane_spacing_m`, partitions lanes across available aircraft proportionally to `usable_wh`, alternates lane direction for smooth turns, and assigns exclusive deconflicted altitude layers (`35m, 45m, 55m, 65m`).
 - **Perimeter Patrol (`plan_perimeter_patrol`):** Spaces aircraft equidistantly around a closed polygon loop on deconflicted altitudes with continuous wrap-around.
 
-### 6.2 Decentralized CBBA Self-Healing (`crates/common/src/cbba.rs`)
-When a search mission launches, lanes are stored as atomic `SearchBundle` records. If any aircraft fails (fault injection) or is cryptographically revoked (even during a cellular blackout), surviving peers run `reallocate_unclaimed_lanes`:
+### 6.2 Decentralized CBBA Self-Healing & Zero-Gap Predictive Relief-on-Station
+When a search mission launches, lanes are stored as atomic `SearchBundle` records. If any aircraft fails (fault injection) or is cryptographically revoked (even during a cellular blackout), surviving peers run `reallocate_unclaimed_lanes` (`crates/common/src/cbba.rs`):
 - Releases all incomplete lanes owned by dead/revoked aircraft.
 - Greedily assigns each unclaimed lane to the surviving bidder maximizing:
   $$\text{score}(d) = \frac{E_{\text{usable}}(d)}{1 + \text{active\_lanes}(d)}$$
 - Surviving aircraft seamlessly splice the absorbed lanes into their active mission executive with zero base intervention.
+
+For continuous target tracking, the 5 Hz supervisor in `crates/c2-gateway/src/main.rs` runs **Zero-Gap Predictive Relief-on-Station** (`find_relief_handoff_candidate`): whenever an aircraft in `TRACK_LOITER` drops within its predictive relief margin (`time_to_rtb_s <= 180s` or usable energy nearing `E_RTB`), the supervisor automatically dispatches the highest-energy standby aircraft to intercept the target before the outgoing drone initiates RTB, maintaining unbroken sensor custody.
 
 ### 6.3 Multi-Drone Track-to-Track Fusion (`crates/common/src/fusion.rs`)
 When multiple drones observe the same target within `association_gate_m` (25m), `fuse_track_observation` merges observations via inverse-variance weighting:
@@ -250,7 +255,8 @@ Default bind: `127.0.0.1:8080` (proxied by Vite on `127.0.0.1:5173`).
 | `GET /api/state` | `StateSnapshot` JSON | Full Entities, active mission polygon, DDIL `ChaosConfig`, `MeshTopology`, event log, and `SecurityStatusDto` |
 | `POST /api/demo/reset` | `{ ok, recalled }` | Clears chaos flags, revocations, Keep-Out NFZs, and active polygon; recalls all aircraft to home docks to recharge |
 | `GET /api/entities?component=...` | Filtered `Entity[]` JSON | Component-filtered queries (`drone`, `track`, `geoshape`, `air_traffic`, `all`) |
-| `POST /api/entities/publish` | `GeoShape` / `AirTraffic` / `Track` | Open Integration API: injects external Keep-Out NFZs, ADS-B contacts, or 3rd-party tracks into AEAD Zenoh + CRDT store |
+| `POST /api/entities/publish` | `GeoShape` / `AirTraffic` / `Track` (+ optional `thumbnail_jpeg_b64`) | Open Integration API: injects external Keep-Out NFZs, ADS-B contacts, or 3rd-party/YOLO tracks (with <=64 KB JPEG crops) into AEAD Zenoh + CRDT store |
+| `GET /api/entities/{entity_id}/thumbnail` | `image/jpeg` | Serves compact edge-vision target crop captured by `perception/` or onboard AI |
 | `DELETE /api/entities/{entity_id}` | `{ deleted }` | Clears dynamic No-Fly Zone from CRDT store and all drones' `SafetyEnergyGuard`s |
 | `WS /ws` | 5 Hz `StateSnapshot` stream | Real-time push feed powering the Tactical Map UI |
 | `POST /api/tasks` | `{ kind, polygon?, track_id?, drone_id? }` | Unified declarative tasking (`AREA_SEARCH`, `PERIMETER_PATROL`, `COMMS_RELAY`, `TRACK_TARGET`, `PERCH_SENTINEL`) |
@@ -260,25 +266,27 @@ Default bind: `127.0.0.1:8080` (proxied by Vite on `127.0.0.1:5173`).
 | `POST /api/tracks/{track_id}/assign` | `{ track_id, assigned_drone_id }` | Selects unassigned highest-energy aircraft for `TRACK_LOITER` and pushes instant UI sync |
 | `POST /api/drones/{drone_id}/command` | `{ action: "rtb" \| "hold" \| "land" \| "perch" }` | Sends signed single-aircraft tactical override |
 | `POST /api/chaos/cellular` | `{ enabled: bool }` | Toggles global cellular blackout (DDIL mode) |
+| `POST /api/chaos/adsb-intruder` | `{ ok, callsign, alt_rel_m, speed_mps }` | Spawns a live moving manned helicopter (`MEDEVAC-1`) across the operational sector to exercise automated ADS-B DAA yielding |
 | `POST /api/chaos/gps-jamming` | `{ enabled: bool }` | Injects/clears simulated GPS jamming to exercise `NavSupervisor` VIO/TRN failover |
 | `POST /api/chaos/kill/{drone_id}` | `{ drone_id, killed }` | Injects/clears simulated airframe failure and triggers CBBA self-healing |
 | `POST /api/security/revoke/{drone_id}` | `{ drone_id, revoked }` | Cryptographically blacklists/re-admits node across mesh + triggers CBBA healing |
 | `POST /api/fleet/deploy-relay` | `{ relay_drone_id }` | Deploys highest-energy reachable aircraft into 88m `COMMS_RELAY` |
 | `POST /api/bases/handoff` | `{ target_base_id: "base-alpha" \| "base-bravo" }` | Transfers Ed25519 command authority and increments monotonic `lease_epoch` |
 | `GET /api/interop/cot` | `application/xml` | Exports live fleet (`a-f-A-M-H-Q`) and tracks (`a-u-G`) as ATAK Cursor-on-Target XML |
+| `GET /api/interop/klv/{drone_id}` | JSON (`packet_hex`, `checksum_valid`, fields) | Encodes live drone telemetry into a spec-compliant **MISB ST 0601.19 (STANAG 4609)** KLV binary packet with verified BCC-16 checksum |
 
 ### 7.2 MCAP Black-Box Flight Recorder (`crates/edge-agent/src/recorder.rs`)
 All decrypted `fleet.v1.Entity` messages are recorded with nanosecond timestamps into standard **MCAP** containers (`logs/phase0_demo.mcap`, `logs/c2_live_session.mcap`) compatible with **Foxglove Studio** for deterministic swarm replay and FAA Part 108 audit trails.
 
 ### 7.3 Tactical C2 Frontend (`apps/c2-web`)
-Built with React 19, TypeScript, **MapLibre GL**, and **Deck.gl (`MapboxOverlay`)** rendering 14 synchronized GPU layers over darkened Esri World Imagery (with offline `#090e17` fallback + 100m tactical grid), including crimson Keep-Out No-Fly Zone polygons + interactive **Draw No-Fly Zone** tool, amber ADS-B `AirTraffic` contacts, live `TaskStatus` progress bars on fleet cards, multi-sensor `Provenance` lineage with stale decay on tracks, and an offline **AI Mission Copilot** command bar.
+Built with React 19, TypeScript, **MapLibre GL**, and **Deck.gl (`MapboxOverlay`)** rendering 14 synchronized GPU layers over darkened Esri World Imagery (with offline `#090e17` fallback + 100m tactical grid), including crimson Keep-Out No-Fly Zone polygons + interactive **Draw No-Fly Zone** tool, amber ADS-B `AirTraffic` contacts + **Manned Heli (DAA)** trigger, clickable **Edge Vision Snapshot** thumbnails + inspection modal, **MISB 0601 KLV** live binary packet inspector modal, live `TaskStatus` progress bars on fleet cards, multi-sensor `Provenance` lineage with stale decay on tracks, and an offline **AI Mission Copilot** command bar.
 
 ---
 
 ## 8. AI & Edge Intelligence Architecture
 
 OpenFleet applies AI selectively across four decoupled tiers while keeping flight stabilization, safety envelopes, and cryptography strictly deterministic in Rust:
-1. **Edge Perception (Drone Companion, Zenoh SHM):** Aerial YOLOv11/RT-DETR (EO+IR), click-to-track NanoTrack, and OSNet Re-ID embeddings publish structured `Track` entities only.
+1. **Edge Perception (`perception/`, Drone Companion / ONNX Runtime):** Implemented and verified with real **YOLOv8n ONNX** (`detector.py`), camera-pose WGS84 ray-cast geo-projection (`geo_project.py`), IoU multi-object tracking (`tracker.py`), and compact (`<=64 KB`) JPEG target crops published as structured `Track` entities (never commanding actuators directly). Ready for TensorRT YOLOv11/RT-DETR and OSNet Re-ID deployment on Jetson Orin Nano in Phase 3.
 2. **Offline C2 Mission Copilot (Field Base):** Translates natural-language commander intent (`POST /api/copilot/plan`) into structured visual draft plans requiring explicit human approval and Ed25519 signing.
 3. **GPS-Denied Visual Navigation (Phase 4 Sidecar):** Learned terrain matching against cached offline satellite tiles, gated by `NavSupervisor` and PX4 `EKF2`.
 4. **Swarm Simulation & Priors:** Fast-time `mock-sim` stress testing for relay placement and jamming resilience, validated at runtime by `SafetyEnergyGuard`.
@@ -303,26 +311,30 @@ OpenFleet applies AI selectively across four decoupled tiers while keeping fligh
 
 ## 10. Verification Suite & Developer Runbook
 
-### Automated Unit Test Matrix (26 Rust + 2 Python Passing, 0 Clippy/Rustdoc Warnings)
-| Crate | Test Suite | Verified Guarantee |
+### Automated Unit Test Matrix (32 Rust + 5 Python Passing, 0 Clippy/Rustdoc/Ruff/ESLint Warnings)
+| Crate / Package | Test Suite | Verified Guarantee |
 | :--- | :--- | :--- |
-| `fleet-common` (15) | `geo`, `hlc`, `store` (4) | Sub-mm ENU <-> WGS84 projection, HLC monotonicity, LWW partial CRDT merges, TTL expiration pruning |
+| `fleet-common` (16) | `geo`, `hlc`, `store` (4) | Sub-mm ENU <-> WGS84 projection, HLC monotonicity, LWW partial CRDT merges, TTL expiration pruning |
 | `fleet-common` | `security` & `auth` (6) | Pluggable ChaCha20 / AES-256-GCM / No-Op suite isolation, AAD binding, `ReplayGuard`, `MissionKeyBundle`, pluggable Ed25519 signer/verifier |
-| `fleet-common` | `planner`, `cbba`, `fusion` (5) | Energy-weighted search, perimeter patrol, polygon containment, CBBA lane healing, inverse-variance track fusion & `Provenance` |
-| `fleet-edge-agent` (6) | `safety_guard` (4) | 3D keep-in geofence, dynamic Keep-Out `GeoShape` polygons, headwind/tailwind RTB math, cold-weather derating |
-| `fleet-edge-agent` | `mavlink_fc` & `nav_supervisor` (2) | PX4 `OFFBOARD` pre-streaming, ArduPilot auto-detect + `HOME_POSITION`/`COMMAND_ACK`, GPS-jamming VIO->TRN failover |
+| `fleet-common` | `planner`, `cbba`, `fusion` (6) | Energy-weighted search, perimeter patrol, polygon containment, 2D visibility-graph NFZ detours, CBBA lane healing, inverse-variance track fusion & `Provenance` |
+| `fleet-edge-agent` (8) | `safety_guard` (4) | 3D keep-in geofence, dynamic Keep-Out `GeoShape` polygons, headwind/tailwind RTB math, cold-weather derating |
+| `fleet-edge-agent` | `daa` (2) | 3D CPA manned-aircraft conflict yield trigger + clear recovery, vertical well-clear overflight ignore |
+| `fleet-edge-agent` | `mavlink_fc` & `nav_supervisor` (2) | PX4 `OFFBOARD` pre-stream, ArduPilot auto-detect + `HOME_POSITION`/`COMMAND_ACK`, GPS-jamming VIO->TRN failover |
 | `fleet-mock-sim` (1) | `takeoff_transit_land_and_perch_power_savings` | Kinematic physics, NaN guard, 0W propulsion perch savings, home-dock auto-recharge |
 | `fleet-net-chaos` (2) | `airborne_relay_...`, `cellular_dead_zone_...` | 2-hop 85m airborne relay BFS bridging, dead-zone & killed-node exclusion |
 | `fleet-cot-bridge` (1) | `generates_valid_atak_cot_xml_for_uas_and_tracks` | Standards-compliant ATAK CoT `<event>` XML for UAS, ADS-B, and fused tracks |
-| `fleet-c2-gateway` (1) | `unix_secs_to_iso8601_formats_known_utc_timestamps` | Zero-dependency UTC RFC 3339 timestamp formatting for live CoT feeds |
+| `fleet-misb-klv` (1) | `encodes_and_verifies_spec_compliant_misb_0601_klv_packet` | MISB ST 0601.19 Universal Key framing, BER length, WGS84/FOV scaling, BCC-16 checksum verification |
+| `fleet-c2-gateway` (3) | `iso8601`, `decode_base64`, `predictive_relief` | UTC RFC 3339 timestamps, zero-dep JPEG base64 thumbnail validation, Zero-Gap Predictive Relief standby selection |
+| `sdk/python` + `perception/` (5) | `test_sdk` (2) & `test_perception` (3) | Python SDK entity publishing, WGS84 camera ray-cast geo-projection, IoU tracking, JPEG thumbnail framing |
 
 ### Quick Developer Commands
 
 ```bash
-# Strict lints, full workspace unit tests (26 Rust + 2 Python), and Rustdoc check
+# Strict lints, full workspace unit tests (32 Rust + 5 Python), and Rustdoc check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python -m unittest discover -s sdk/python -v
+python -m unittest discover -s perception -p "test_*.py" -v
 
 # Generate an offline 24h Mission Key Bundle (chacha20 | aes256gcm | noop)
 cargo run --bin fleet-keygen -- --mission-id op-alpha --cipher aes256gcm --out logs/mission_keys.json
