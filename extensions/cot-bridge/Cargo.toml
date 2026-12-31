@@ -1,0 +1,9 @@
+[package]
+name = "fleet-cot-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ATAK / Cursor-on-Target (CoT) XML interoperability bridge (Open-Core Extension)"
+
+[dependencies]
+fleet-proto.workspace = true

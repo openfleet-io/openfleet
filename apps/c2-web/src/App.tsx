@@ -1,0 +1,909 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  ArrowLeftRight,
+  BatteryCharging,
+  Crosshair,
+  Eye,
+  FileCode2,
+  Home,
+  Pause,
+  Pentagon,
+  Plane,
+  Play,
+  Radio,
+  RotateCcw,
+  Satellite,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
+  Trash2,
+  Wifi,
+  WifiOff,
+  Wind,
+  ZapOff,
+} from 'lucide-react';
+import TacticalMap from './TacticalMap';
+import {
+  BEARER_LABELS,
+  Entity,
+  FLIGHT_MODE_LABELS,
+  NAV_SOURCE_LABELS,
+  POWER_MODE_LABELS,
+  StateSnapshot,
+  TASK_STATE_LABELS,
+} from './types';
+
+const DEFAULT_ORIGIN: [number, number] = [-122.1697, 37.4275];
+
+// Preset ISR sector extending beyond 200m direct RF range so Cellular Blackout & Airborne Relay shine!
+const DEMO_SECTOR_POLYGON: [number, number][] = [
+  [-122.1714, 37.4283],
+  [-122.1660, 37.4283],
+  [-122.1660, 37.4307],
+  [-122.1714, 37.4307],
+];
+
+interface CopilotAction {
+  label: string;
+  method: string;
+  endpoint: string;
+  body: Record<string, unknown>;
+}
+
+interface CopilotProposal {
+  summary: string;
+  safety_note: string;
+  preview_polygon?: [number, number][] | null;
+  actions: CopilotAction[];
+}
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [trails, setTrails] = useState<Record<string, [number, number, number][]>>({});
+  const [drawMode, setDrawMode] = useState<'none' | 'search' | 'patrol' | 'nfz'>('none');
+  const [draftPolygon, setDraftPolygon] = useState<[number, number][]>([]);
+  const [selectedDroneId, setSelectedDroneId] = useState<string | null>(null);
+  const [cotXml, setCotXml] = useState<string | null>(null);
+  const [copilotInput, setCopilotInput] = useState('');
+  const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((curr) => (curr === msg ? null : curr));
+      toastTimerRef.current = null;
+    }, 3800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const safeFetch = useCallback(
+    async (input: string, init?: RequestInit): Promise<Response | null> => {
+      try {
+        return await fetch(input, init);
+      } catch {
+        notify('Gateway unreachable: check that fleet-c2-gateway is running.');
+        return null;
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let closed = false;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${window.location.host}/ws`);
+      ws.onopen = () => setConnected(true);
+      ws.onclose = () => {
+        setConnected(false);
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, 1500);
+        }
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const data: StateSnapshot = JSON.parse(ev.data);
+          setSnapshot(data);
+          setTrails((prev) => {
+            const next = { ...prev };
+            for (const e of data.entities) {
+              if (e.capability && !e.track && e.pose?.global && e.flight_status?.armed) {
+                const pt: [number, number, number] = [
+                  e.pose.global.lon_deg,
+                  e.pose.global.lat_deg,
+                  e.pose.global.alt_rel_m,
+                ];
+                const arr = next[e.id] ? [...next[e.id], pt] : [pt];
+                next[e.id] = arr.slice(-90);
+              }
+            }
+            return next;
+          });
+        } catch {
+          // ignore malformed frame
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, []);
+
+  const drones = useMemo<Entity[]>(
+    () => (snapshot?.entities ?? []).filter((e) => Boolean(e.capability) && !e.track),
+    [snapshot]
+  );
+
+  const tracks = useMemo<Entity[]>(
+    () => (snapshot?.entities ?? []).filter((e) => Boolean(e.track)),
+    [snapshot]
+  );
+
+  const geoShapes = useMemo<Entity[]>(
+    () =>
+      (snapshot?.entities ?? []).filter(
+        (e) => Boolean(e.geo_shape && e.geo_shape.kind === 2 && e.geo_shape.polygon.length >= 3)
+      ),
+    [snapshot]
+  );
+
+  const airTraffic = useMemo<Entity[]>(
+    () => (snapshot?.entities ?? []).filter((e) => Boolean(e.air_traffic && e.pose?.global)),
+    [snapshot]
+  );
+
+  const wind = drones[0]?.kinematics;
+  const origin = snapshot?.origin ?? DEFAULT_ORIGIN;
+  const cellularOn = snapshot?.chaos?.cellular_enabled ?? true;
+  const gpsJammed = snapshot?.chaos?.gps_jamming_enabled ?? false;
+  const killedDrones = snapshot?.chaos?.killed_drones ?? [];
+  const revokedDrones = snapshot?.security?.revoked_drones ?? [];
+  const inactiveOnMap = useMemo(
+    () => Array.from(new Set([...killedDrones, ...revokedDrones])),
+    [killedDrones, revokedDrones]
+  );
+  const activeBase = snapshot?.base_id ?? 'base-alpha';
+  const nextBase = activeBase === 'base-alpha' ? 'base-bravo' : 'base-alpha';
+
+  const handleMapClick = useCallback(
+    (lngLat: [number, number]) => {
+      if (drawMode === 'none') return;
+      setDraftPolygon((prev) => [...prev, lngLat]);
+    },
+    [drawMode]
+  );
+
+  const launchPolygonMission = async (kind: 'search' | 'patrol' | 'nfz', polygon: [number, number][]) => {
+    if (polygon.length < 3) {
+      notify('Click at least 3 points on the map to define an area.');
+      return;
+    }
+    if (kind === 'nfz') {
+      const nfzIndex = geoShapes.length + 1;
+      const res = await safeFetch('/api/entities/publish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_sensor: activeBase,
+          geo_shape: {
+            kind: 'KEEP_OUT',
+            label: `Keep-Out NFZ #${nfzIndex}`,
+            polygon,
+            min_alt_m: 0,
+            max_alt_m: 150,
+          },
+        }),
+      });
+      if (!res) return;
+      if (res.ok) {
+        notify(`Published Keep-Out No-Fly Zone #${nfzIndex} to all drones' SafetyGuards`);
+        setDrawMode('none');
+        setDraftPolygon([]);
+      } else {
+        notify(`Failed to publish No-Fly Zone: ${await res.text()}`);
+      }
+      return;
+    }
+    const res = await safeFetch(`/api/missions/${kind}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ polygon, lane_spacing_m: 45 }),
+    });
+    if (!res) return;
+    if (res.ok) {
+      const data = await res.json();
+      notify(`Dispatched ${kind.toUpperCase()} (${data.mission_id}) to ${data.assigned_drones} drones`);
+      setDrawMode('none');
+      setDraftPolygon([]);
+    } else {
+      notify(`Mission dispatch failed: ${await res.text()}`);
+    }
+  };
+
+  const deleteNoFlyZone = async (entityId: string) => {
+    const res = await safeFetch(`/api/entities/${entityId}`, { method: 'DELETE' });
+    if (res?.ok) {
+      notify(`Cleared No-Fly Zone ${entityId}`);
+    }
+  };
+
+  const sendDroneCommand = async (droneId: string, action: 'rtb' | 'hold' | 'land' | 'perch') => {
+    const res = await safeFetch(`/api/drones/${droneId}/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    if (res?.ok) notify(`Signed ${action.toUpperCase()} sent to ${droneId}`);
+  };
+
+  const assignTracker = async (trackId: string) => {
+    const res = await safeFetch(`/api/tracks/${trackId}/assign`, { method: 'POST' });
+    if (res?.ok) {
+      const data = await res.json();
+      notify(`Assigned ${data.assigned_drone_id} to track ${trackId}`);
+    }
+  };
+
+  const toggleCellular = async () => {
+    const res = await fetch('/api/chaos/cellular', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !cellularOn }),
+    });
+    if (res.ok) {
+      notify(!cellularOn ? 'Cellular restored (LTE/5G active)' : 'CELLULAR BLACKOUT: RF Mesh & Relay mode');
+    }
+  };
+
+  const toggleGpsJamming = async () => {
+    const res = await fetch('/api/chaos/gps-jamming', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !gpsJammed }),
+    });
+    if (res.ok) {
+      notify(
+        !gpsJammed
+          ? 'GPS JAMMING ACTIVE: NavSupervisor failing over to VIO -> Terrain-Relative Nav'
+          : 'GNSS signal restored: returning to GPS_STD'
+      );
+    }
+  };
+
+  const toggleKillDrone = async (droneId: string) => {
+    const res = await fetch(`/api/chaos/kill/${droneId}`, { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      notify(
+        data.killed
+          ? `Fault injected on ${droneId}: surviving fleet running CBBA reallocation`
+          : `${droneId} restored to mesh`
+      );
+    }
+  };
+
+  const toggleRevokeDrone = async (droneId: string) => {
+    const res = await fetch(`/api/security/revoke/${droneId}`, { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      notify(
+        data.revoked
+          ? `SECURITY: ${droneId} keys/certs revoked across mesh (CBBA healing triggered)`
+          : `SECURITY: ${droneId} re-admitted with fresh credentials`
+      );
+    }
+  };
+
+  const deployRelay = async () => {
+    const res = await fetch('/api/fleet/deploy-relay', { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      notify(`Deploying ${data.relay_drone_id} as 88m Airborne Comms Relay`);
+    }
+  };
+
+  const handoffLease = async () => {
+    const res = await fetch('/api/bases/handoff', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_base_id: nextBase }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      notify(`Authority Lease #${data.lease_epoch} handed off to ${data.active_base_id.toUpperCase()}`);
+    }
+  };
+
+  const openCotPreview = async () => {
+    const res = await fetch('/api/interop/cot');
+    if (res.ok) {
+      setCotXml(await res.text());
+    }
+  };
+
+  const draftCopilotMission = async (promptText?: string) => {
+    const prompt = (promptText ?? copilotInput).trim();
+    if (!prompt) return;
+    setCopilotInput(prompt);
+    const res = await fetch('/api/copilot/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    });
+    if (res.ok) {
+      const proposal: CopilotProposal = await res.json();
+      setCopilotProposal(proposal);
+      if (proposal.preview_polygon) {
+        setDraftPolygon(proposal.preview_polygon);
+      }
+    }
+  };
+
+  const approveCopilotProposal = async () => {
+    if (!copilotProposal) return;
+    for (const act of copilotProposal.actions) {
+      await fetch(act.endpoint, {
+        method: act.method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(act.body),
+      });
+    }
+    notify(`Approved & Ed25519-signed ${copilotProposal.actions.length} Copilot action(s)`);
+    setCopilotProposal(null);
+    setDraftPolygon([]);
+    setCopilotInput('');
+  };
+
+  const rtbAll = async () => {
+    await Promise.all(drones.map((d) => sendDroneCommand(d.id, 'rtb')));
+    notify('Emergency Fleet RTB dispatched to reachable aircraft');
+  };
+
+  const holdAll = async () => {
+    await Promise.all(drones.map((d) => sendDroneCommand(d.id, 'hold')));
+    notify('Fleet HOLD dispatched (all reachable aircraft pausing in place)');
+  };
+
+  const resetDemo = async () => {
+    const res = await safeFetch('/api/demo/reset', { method: 'POST' });
+    if (!res) return;
+    setDrawMode('none');
+    setDraftPolygon([]);
+    setTrails({});
+    setCopilotProposal(null);
+    notify('Demo reset: chaos & NFZs cleared, fleet recalled to home docks');
+  };
+
+  return (
+    <div className="c2-root">
+      <TacticalMap
+        origin={origin}
+        baseId={activeBase}
+        drones={drones}
+        tracks={tracks}
+        geoShapes={geoShapes}
+        airTraffic={airTraffic}
+        trails={trails}
+        activeMission={snapshot?.active_mission}
+        topology={snapshot?.topology}
+        rfRangeM={snapshot?.chaos?.rf_range_m ?? 200}
+        killedDrones={inactiveOnMap}
+        draftPolygon={draftPolygon}
+        drawMode={drawMode}
+        selectedDroneId={selectedDroneId}
+        onMapClick={handleMapClick}
+        onSelectDrone={setSelectedDroneId}
+      />
+
+      {/* Top Tactical Status Bar */}
+      <header className="top-bar">
+        <div className="brand">
+          <span className="brand-dot" />
+          <span className="brand-title">OPENFLEET C2</span>
+          <span className={`pill ${activeBase === 'base-alpha' ? 'pill-blue' : 'pill-purple'}`}>
+            {activeBase === 'base-alpha' ? 'BASE-ALPHA (FIELD)' : 'BASE-BRAVO (HQ)'}
+          </span>
+          <button
+            className="btn btn-compact"
+            title="Transfer Ed25519 Command Authority to Peer Geo-C2 Base"
+            onClick={handoffLease}
+          >
+            <ArrowLeftRight size={12} /> Handoff Lease
+          </button>
+        </div>
+
+        <div className="status-strip">
+          <div className="metric" title="Pluggable End-to-End Payload Cipher + Signed Commands + Replay Guard">
+            <ShieldCheck size={14} className="text-green" />
+            <span>
+              {(snapshot?.security?.cipher ?? 'CHACHA20-POLY1305 AEAD').toUpperCase()} · LEASE #{snapshot?.lease_epoch ?? 1}
+            </span>
+          </div>
+          <button
+            className={`metric-btn ${cellularOn ? 'metric-cell-on' : 'metric-cell-off'}`}
+            onClick={toggleCellular}
+            title="Toggle Cellular Blackout (DDIL Mode)"
+          >
+            {cellularOn ? <Wifi size={14} /> : <WifiOff size={14} />}
+            <span>{cellularOn ? 'CELLULAR ON' : 'CELLULAR BLACKOUT'}</span>
+          </button>
+          <button
+            className={`metric-btn ${gpsJammed ? 'metric-gps-jam' : 'metric-cell-on'}`}
+            onClick={toggleGpsJamming}
+            title="Inject Simulated GPS Jamming / Spoofing (Triggers VIO -> TRN Failover)"
+          >
+            <Satellite size={14} />
+            <span>{gpsJammed ? 'GPS JAMMED (VIO/TRN)' : 'GNSS NOMINAL'}</span>
+          </button>
+          <div className="metric">
+            <Radio size={14} className={connected ? 'text-green' : 'text-red'} />
+            <span>{(snapshot?.topology?.edges.length ?? 0)} RF LINKS</span>
+          </div>
+          <div className="metric">
+            <Wind size={14} />
+            <span>
+              {wind ? Math.hypot(wind.wind_east_mps, wind.wind_north_mps).toFixed(1) : '0.0'} m/s
+            </span>
+          </div>
+          <div className="metric">
+            <Activity size={14} />
+            <span>{drones.length} UAS · {tracks.length} TRACKS</span>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+          <button
+            className="btn btn-secondary"
+            onClick={resetDemo}
+            title="Stop mission, clear chaos & NFZs, and recall fleet to home docks"
+          >
+            <RotateCcw size={14} /> RESET
+          </button>
+          <button className="btn btn-danger" onClick={rtbAll}>
+            <Home size={14} /> ALL RTB
+          </button>
+        </div>
+      </header>
+
+      {/* Left Panel: Fleet Roster */}
+      <aside className="panel panel-left">
+        <div className="panel-header">
+          <span>FLEET ROSTER ({drones.length})</span>
+          <span className="muted">DDIL + CBBA</span>
+        </div>
+        <div className="panel-scroll">
+          {drones.map((d) => {
+            const mode = d.flight_status?.mode ?? 0;
+            const batt = d.power?.battery_pct ?? 0;
+            const rtbMin = (d.power?.time_to_rtb_s ?? 0) / 60;
+            const alt = d.pose?.global?.alt_rel_m ?? 0;
+            const pMode = POWER_MODE_LABELS[d.power?.power_mode ?? 1] ?? 'NORMAL';
+            const navSrc = d.pose?.nav_source ?? 2;
+            const navLabel = NAV_SOURCE_LABELS[navSrc] ?? 'GPS';
+            const killed = killedDrones.includes(d.id);
+            const revoked = revokedDrones.includes(d.id);
+            const nodeConn = snapshot?.topology?.nodes?.[d.id];
+            const bearer = nodeConn?.bearer ?? d.comms?.bearer ?? 1;
+            const disconnected = killed || revoked || (nodeConn ? !nodeConn.can_reach_base : false);
+            const selected = d.id === selectedDroneId;
+
+            return (
+              <div
+                key={d.id}
+                className={`card ${selected ? 'card-selected' : ''} ${killed || revoked ? 'card-killed' : ''}`}
+                onClick={() => setSelectedDroneId(d.id)}
+              >
+                <div className="card-row">
+                  <strong className="mono">{d.id.toUpperCase()}</strong>
+                  <div className="badge-row">
+                    <span className={`nav-badge nav-${navSrc}`}>{navLabel}</span>
+                    <span className={`bearer-badge bearer-${revoked || killed ? 5 : bearer}`}>
+                      {revoked ? 'REVOKED' : killed ? 'FAULT' : BEARER_LABELS[bearer] ?? 'LINK'}
+                    </span>
+                    <span className={`mode-badge mode-${mode}`}>
+                      {revoked
+                        ? 'BLOCKED'
+                        : killed
+                        ? 'LOST'
+                        : disconnected
+                        ? 'BUFFER'
+                        : FLIGHT_MODE_LABELS[mode] ?? 'IDLE'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="telemetry-grid">
+                  <div>
+                    <span className="label">ALT</span>
+                    <span className="val">{alt.toFixed(0)}m</span>
+                  </div>
+                  <div>
+                    <span className="label">BATT</span>
+                    <span className="val">{batt.toFixed(0)}%</span>
+                  </div>
+                  <div>
+                    <span className="label">TIME-TO-RTB</span>
+                    <span className="val">{rtbMin.toFixed(1)}m</span>
+                  </div>
+                </div>
+
+                <div className="battery-track">
+                  <div
+                    className="battery-fill"
+                    style={{
+                      width: `${Math.max(4, Math.min(100, batt))}%`,
+                      background: killed ? '#ef4444' : batt > 35 ? '#22d3ee' : batt > 20 ? '#facc15' : '#ef4444',
+                    }}
+                  />
+                </div>
+
+                {d.task_status && d.task_status.task_id && (
+                  <div className="task-status-row mono">
+                    <span>
+                      TASK: {TASK_STATE_LABELS[d.task_status.state] ?? 'ACTIVE'} ({Math.round(d.task_status.progress_pct)}%)
+                    </span>
+                    <span className="muted">
+                      {d.task_catalog?.supported_kinds?.length
+                        ? `${d.task_catalog.supported_kinds.length} plays`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+
+                <div className="card-footer">
+                  <span className="power-tag">
+                    <BatteryCharging size={12} /> {pMode}
+                  </span>
+                  <div className="btn-group">
+                    <button
+                      className="btn-icon"
+                      title="Hold Position"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        sendDroneCommand(d.id, 'hold');
+                      }}
+                    >
+                      <Pause size={12} />
+                    </button>
+                    <button
+                      className="btn-icon"
+                      title="Perch & Stare Sentinel (0W Propulsion)"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        sendDroneCommand(d.id, 'perch');
+                      }}
+                    >
+                      <Eye size={12} />
+                    </button>
+                    <button
+                      className="btn-icon btn-icon-warn"
+                      title="Return to Base"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        sendDroneCommand(d.id, 'rtb');
+                      }}
+                    >
+                      <Home size={12} />
+                    </button>
+                    <button
+                      className={`btn-icon ${killed ? 'btn-icon-active-danger' : 'btn-icon-danger'}`}
+                      title={killed ? 'Restore Drone' : 'Simulate Drone Failure (Triggers CBBA Self-Healing)'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleKillDrone(d.id);
+                      }}
+                    >
+                      <ZapOff size={12} />
+                    </button>
+                    <button
+                      className={`btn-icon ${revoked ? 'btn-icon-active-danger' : 'btn-icon-danger'}`}
+                      title={
+                        revoked
+                          ? 'Re-admit Drone Credentials'
+                          : 'Revoke Compromised Drone (Blacklist Keys & Certs)'
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleRevokeDrone(d.id);
+                      }}
+                    >
+                      <ShieldOff size={12} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Right Panel: Mission Tasking, DDIL Chaos & ISR Tracks */}
+      <aside className="panel panel-right">
+        <div className="panel-header">
+          <span>MISSION & DDIL CHAOS</span>
+          <span className="muted">PHASE 2</span>
+        </div>
+
+        <div className="mission-controls">
+          <button
+            className="btn btn-primary full-width"
+            onClick={() => launchPolygonMission('search', DEMO_SECTOR_POLYGON)}
+          >
+            <Play size={14} /> QUICK LAUNCH: DEMO ISR SECTOR
+          </button>
+
+          <div className="draw-row">
+            <button
+              className="btn btn-secondary"
+              onClick={holdAll}
+              title="Pause all reachable aircraft in mid-air hover"
+            >
+              <Pause size={13} /> Hold All
+            </button>
+            <button
+              className="btn btn-danger"
+              onClick={resetDemo}
+              title="Stop mission, clear chaos & No-Fly Zones, and recall fleet to docks"
+            >
+              <RotateCcw size={13} /> Stop & Reset
+            </button>
+          </div>
+
+          <div className="draw-row">
+            <button
+              className={`btn ${drawMode === 'search' ? 'btn-active' : 'btn-secondary'}`}
+              onClick={() => {
+                setDrawMode(drawMode === 'search' ? 'none' : 'search');
+                setDraftPolygon([]);
+              }}
+            >
+              <Pentagon size={13} /> Draw Search
+            </button>
+            <button
+              className={`btn ${drawMode === 'patrol' ? 'btn-active' : 'btn-secondary'}`}
+              onClick={() => {
+                setDrawMode(drawMode === 'patrol' ? 'none' : 'patrol');
+                setDraftPolygon([]);
+              }}
+            >
+              <Pentagon size={13} /> Draw Patrol
+            </button>
+          </div>
+
+          <div className="draw-row">
+            <button
+              className={`btn ${drawMode === 'nfz' ? 'btn-nfz-active' : 'btn-nfz'}`}
+              onClick={() => {
+                setDrawMode(drawMode === 'nfz' ? 'none' : 'nfz');
+                setDraftPolygon([]);
+              }}
+            >
+              <ShieldAlert size={13} /> Draw No-Fly Zone
+            </button>
+            <button className="btn btn-secondary" onClick={openCotPreview}>
+              <FileCode2 size={13} /> ATAK CoT
+            </button>
+          </div>
+
+          <button className="btn btn-relay full-width" onClick={deployRelay}>
+            <Radio size={13} /> Deploy 88m Airborne Comms Relay
+          </button>
+
+          {drawMode !== 'none' && (
+            <div className={`draw-banner ${drawMode === 'nfz' ? 'draw-banner-nfz' : ''}`}>
+              <span>
+                {drawMode === 'nfz'
+                  ? `Click map to place No-Fly Zone vertices (${draftPolygon.length} pts)`
+                  : `Click map to place vertices (${draftPolygon.length} pts)`}
+              </span>
+              <div className="draw-row">
+                <button
+                  className={`btn ${drawMode === 'nfz' ? 'btn-danger' : 'btn-primary'}`}
+                  disabled={draftPolygon.length < 3}
+                  onClick={() => launchPolygonMission(drawMode, draftPolygon)}
+                >
+                  {drawMode === 'nfz' ? 'Publish No-Fly Zone' : `Launch ${drawMode.toUpperCase()}`}
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setDraftPolygon([]);
+                    setDrawMode('none');
+                  }}
+                >
+                  <Trash2 size={13} /> Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {(geoShapes.length > 0 || airTraffic.length > 0) && (
+          <div className="airspace-strip">
+            <div className="panel-header" style={{ marginTop: 10, marginBottom: 6 }}>
+              <span>AIRSPACE &amp; EXTERNAL FEEDS</span>
+              <span className="muted">
+                {geoShapes.length} NFZ · {airTraffic.length} ADS-B
+              </span>
+            </div>
+            <div className="airspace-list">
+              {geoShapes.map((g) => (
+                <div key={g.id} className="airspace-chip chip-nfz">
+                  <span>
+                    <ShieldAlert size={11} /> {g.geo_shape?.label ?? g.id}
+                  </span>
+                  <button
+                    className="btn-icon btn-icon-danger"
+                    title="Clear No-Fly Zone"
+                    onClick={() => deleteNoFlyZone(g.id)}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              ))}
+              {airTraffic.map((a) => (
+                <div key={a.id} className="airspace-chip chip-adsb mono">
+                  <span>
+                    <Plane size={11} /> {a.air_traffic?.callsign} ({Math.round(a.pose?.global?.alt_rel_m ?? 0)}m)
+                  </span>
+                  <span className="muted">{a.air_traffic?.source ?? 'ADS-B'}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="panel-header" style={{ marginTop: 12 }}>
+          <span>DETECTED ISR TRACKS ({tracks.length})</span>
+          <span className="muted">FUSED</span>
+        </div>
+
+        <div className="panel-scroll" style={{ maxHeight: 220 }}>
+          {tracks.length === 0 ? (
+            <div className="empty-state">
+              No targets detected yet. Launch a Search Sector to sweep with onboard sensors.
+            </div>
+          ) : (
+            tracks.map((t) => (
+              <div key={t.id} className="card card-track">
+                <div className="card-row">
+                  <strong className="track-title">
+                    <Crosshair size={13} /> {t.track?.classification}
+                  </strong>
+                  <span className="conf-badge">
+                    {Math.round((t.track?.confidence ?? 0) * 100)}%
+                  </span>
+                </div>
+                <div className="track-meta mono">
+                  {t.id} · ±{(t.pose?.position_std_m ?? 1.8).toFixed(1)}m
+                  {t.provenance?.contributing_ids?.length
+                    ? ` · ${t.provenance.contributing_ids.join('+')}`
+                    : ''}
+                </div>
+                <div className="card-footer">
+                  <span className="muted">
+                    {t.track?.assigned_drone_id
+                      ? `TRACKED BY ${t.track.assigned_drone_id.toUpperCase()}`
+                      : 'UNASSIGNED'}
+                  </span>
+                  <button
+                    className={`btn ${t.track?.assigned_drone_id ? 'btn-tracking-active' : 'btn-track'}`}
+                    onClick={() => assignTracker(t.id)}
+                  >
+                    <Crosshair size={12} />{' '}
+                    {t.track?.assigned_drone_id ? 'Reassign' : 'Assign Tracker'}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="panel-header" style={{ marginTop: 10 }}>
+          <span>AUTONOMY & MESH LOG</span>
+          <span className="muted">LIVE</span>
+        </div>
+        <div className="event-log mono">
+          {(snapshot?.events ?? []).slice(-6).reverse().map((ev, i) => (
+            <div key={i} className="event-line">
+              &gt; {ev}
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      {cotXml && (
+        <div className="modal-backdrop" onClick={() => setCotXml(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <span>ATAK CURSOR-ON-TARGET (CoT) XML STREAM</span>
+              <button className="btn btn-compact" onClick={() => setCotXml(null)}>
+                Close
+              </button>
+            </div>
+            <pre className="cot-pre mono">{cotXml}</pre>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom-Center Offline C2 Mission Copilot Bar */}
+      <div className="copilot-dock">
+        {copilotProposal && (
+          <div className="copilot-proposal">
+            <div className="card-row" style={{ marginBottom: 6 }}>
+              <strong className="copilot-title">
+                <Sparkles size={13} /> COPILOT MISSION DRAFT (HUMAN-ON-THE-LOOP)
+              </strong>
+              <span className="pill pill-blue">{copilotProposal.actions.length} STEPS</span>
+            </div>
+            <div className="copilot-summary">{copilotProposal.summary}</div>
+            <ul className="copilot-steps">
+              {copilotProposal.actions.map((a, idx) => (
+                <li key={idx}>{a.label}</li>
+              ))}
+            </ul>
+            <div className="copilot-safety">{copilotProposal.safety_note}</div>
+            <div className="draw-row" style={{ marginTop: 8 }}>
+              <button className="btn btn-primary" onClick={approveCopilotProposal}>
+                <ShieldCheck size={13} /> Approve & Sign (Ed25519)
+              </button>
+              <button
+                className="btn btn-secondary"
+                onClick={() => {
+                  setCopilotProposal(null);
+                  setDraftPolygon([]);
+                }}
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        )}
+
+        <form
+          className="copilot-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            draftCopilotMission();
+          }}
+        >
+          <Sparkles size={15} className="copilot-icon" />
+          <input
+            className="copilot-input"
+            type="text"
+            placeholder='Mission Copilot (offline): e.g. "Search east sector, sever cellular, and deploy relay"'
+            value={copilotInput}
+            onChange={(e) => setCopilotInput(e.target.value)}
+          />
+          <button type="submit" className="btn btn-primary">
+            Draft Plan
+          </button>
+        </form>
+      </div>
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

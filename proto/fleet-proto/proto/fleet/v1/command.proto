@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+import "fleet/v1/entity.proto";
+
+// Zero-trust signed command envelope with pluggable signature suite agility.
+message SignedCommand {
+  string command_id = 1;
+  string target_drone_id = 2;
+  string issuer_base_id = 3;
+  uint64 lease_epoch = 4;
+  uint64 issued_at_ms = 5;
+  uint64 nonce = 6;
+  bytes payload_bytes = 7;
+  bytes ed25519_signature = 8;
+  // Pluggable signature suite identifier (e.g. "ed25519", "ecdsa-p256", "ml-dsa-65").
+  string signature_suite = 9;
+}
+
+message CommandPayload {
+  oneof command {
+    ArmCommand arm = 1;
+    TakeoffCommand takeoff = 2;
+    GotoWaypointCommand goto_waypoint = 3;
+    AssignMissionCommand assign_mission = 4;
+    ReturnToBaseCommand rtb = 5;
+    HoldCommand hold = 6;
+    LandCommand land = 7;
+    PerchAndStareCommand perch = 8;
+  }
+}
+
+message ArmCommand {
+  bool arm = 1;
+}
+
+message TakeoffCommand {
+  double target_alt_rel_m = 1;
+}
+
+message GotoWaypointCommand {
+  Wgs84Position target = 1;
+  double speed_mps = 2;
+}
+
+message AssignMissionCommand {
+  MissionTask task = 1;
+}
+
+message ReturnToBaseCommand {
+  string reason = 1;
+}
+
+message HoldCommand {}
+
+message LandCommand {}
+
+message PerchAndStareCommand {
+  Wgs84Position perch_point = 1;
+}

@@ -1,0 +1,43 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Flight logs, mission keys & local offline maps
+logs/
+*.mcap
+*.pmtiles
+*.db
+*.sqlite*
+*mission_keys*.json
+*sitl_keys*.json
+*.key
+*.pem
+.env
+.env.local
+
+# LaTeX intermediate build files
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.toc
+docs/*.synctex.gz
+docs/*.fdb_latexmk
+docs/*.fls
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

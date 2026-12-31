@@ -1,0 +1,246 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+// Composable Entity-Component record replicated across drones and C2 bases.
+message Entity {
+  string id = 1;
+  uint64 updated_hlc_ms = 2;
+  uint32 updated_hlc_counter = 3;
+  string origin_node_id = 4;
+  uint64 expires_at_ms = 5;
+
+  // Optional composable components (Lattice-style bag of components).
+  Pose pose = 10;
+  Kinematics kinematics = 11;
+  VehicleCapability capability = 12;
+  PowerState power = 13;
+  FlightStatus flight_status = 14;
+  CommsLink comms = 15;
+  SensorFootprint sensor_footprint = 16;
+  Track track = 17;
+  MissionTask mission_task = 18;
+  AuthorityLease authority_lease = 19;
+  AirTraffic air_traffic = 20;
+  ChargingDock charging_dock = 21;
+  GeoShape geo_shape = 22;
+  TaskCatalog task_catalog = 23;
+  TaskStatus task_status = 24;
+  Provenance provenance = 25;
+}
+
+message Wgs84Position {
+  double lat_deg = 1;
+  double lon_deg = 2;
+  double alt_amsl_m = 3;
+  double alt_rel_m = 4;
+}
+
+message LocalEnuPosition {
+  double east_m = 1;
+  double north_m = 2;
+  double up_m = 3;
+}
+
+enum NavSource {
+  NAV_SOURCE_UNSPECIFIED = 0;
+  NAV_SOURCE_GPS_RTK = 1;
+  NAV_SOURCE_GPS_STD = 2;
+  NAV_SOURCE_VIO_OPTICAL = 3;
+  NAV_SOURCE_TERRAIN_MATCHED = 4;
+  NAV_SOURCE_DEAD_RECKONING = 5;
+  NAV_SOURCE_SIMULATED = 6;
+}
+
+message Pose {
+  Wgs84Position global = 1;
+  LocalEnuPosition local_enu = 2;
+  double heading_deg = 3;
+  double position_std_m = 4;
+  NavSource nav_source = 5;
+}
+
+message Kinematics {
+  double vx_east_mps = 1;
+  double vy_north_mps = 2;
+  double vz_up_mps = 3;
+  double groundspeed_mps = 4;
+  double wind_east_mps = 5;
+  double wind_north_mps = 6;
+}
+
+enum VehicleKind {
+  VEHICLE_KIND_UNSPECIFIED = 0;
+  VEHICLE_KIND_MULTIROTOR = 1;
+  VEHICLE_KIND_VTOL = 2;
+  VEHICLE_KIND_FIXED_WING = 3;
+  VEHICLE_KIND_GROUND = 4;
+}
+
+message VehicleCapability {
+  VehicleKind kind = 1;
+  double cruise_speed_mps = 2;
+  double optimal_range_speed_mps = 3;
+  double max_altitude_m = 4;
+  double battery_capacity_wh = 5;
+  double sensor_hfov_deg = 6;
+  double sensor_vfov_deg = 7;
+}
+
+enum PowerMode {
+  POWER_MODE_UNSPECIFIED = 0;
+  POWER_MODE_NORMAL = 1;
+  POWER_MODE_TRANSIT_LOW_POWER = 2;
+  POWER_MODE_SEARCH_ADAPTIVE = 3;
+  POWER_MODE_ACTIVE_TRACK = 4;
+  POWER_MODE_PERCH_AND_STARE = 5;
+}
+
+message PowerState {
+  double remaining_wh = 1;
+  double battery_pct = 2;
+  double voltage_v = 3;
+  double current_a = 4;
+  double temperature_c = 5;
+  double required_rtb_wh = 6;
+  double time_to_rtb_s = 7;
+  PowerMode power_mode = 8;
+}
+
+enum FlightMode {
+  FLIGHT_MODE_UNSPECIFIED = 0;
+  FLIGHT_MODE_DISARMED = 1;
+  FLIGHT_MODE_IDLE = 2;
+  FLIGHT_MODE_TAKEOFF = 3;
+  FLIGHT_MODE_EN_ROUTE = 4;
+  FLIGHT_MODE_SEARCH = 5;
+  FLIGHT_MODE_PATROL = 6;
+  FLIGHT_MODE_TRACK_LOITER = 7;
+  FLIGHT_MODE_COMMS_RELAY = 8;
+  FLIGHT_MODE_POP_UP_SYNC = 9;
+  FLIGHT_MODE_PERCH_AND_STARE = 10;
+  FLIGHT_MODE_RTB = 11;
+  FLIGHT_MODE_LAND = 12;
+  FLIGHT_MODE_EMERGENCY = 13;
+}
+
+message FlightStatus {
+  FlightMode mode = 1;
+  bool armed = 2;
+  bool geofence_ok = 3;
+  bool remote_id_ok = 4;
+  string status_note = 5;
+}
+
+enum LinkBearer {
+  LINK_BEARER_UNSPECIFIED = 0;
+  LINK_BEARER_CELLULAR = 1;
+  LINK_BEARER_STARLINK = 2;
+  LINK_BEARER_RF_MESH = 3;
+  LINK_BEARER_AIRBORNE_RELAY = 4;
+  LINK_BEARER_DISCONNECTED = 5;
+  LINK_BEARER_LOCAL_SIM = 6;
+}
+
+message CommsLink {
+  LinkBearer bearer = 1;
+  uint32 rtt_ms = 2;
+  float packet_loss_pct = 3;
+  float tx_power_dbm = 4;
+  uint32 connected_peers = 5;
+}
+
+message SensorFootprint {
+  repeated Wgs84Position ground_corners = 1;
+}
+
+message Track {
+  string classification = 1;
+  float confidence = 2;
+  string assigned_drone_id = 3;
+  bytes reid_embedding = 4;
+  bytes thumbnail_jpeg = 5;
+}
+
+enum MissionKind {
+  MISSION_KIND_UNSPECIFIED = 0;
+  MISSION_KIND_AREA_SEARCH = 1;
+  MISSION_KIND_PERIMETER_PATROL = 2;
+  MISSION_KIND_TRACK_TARGET = 3;
+  MISSION_KIND_COMMS_RELAY = 4;
+  MISSION_KIND_PERCH_SENTINEL = 5;
+}
+
+message MissionTask {
+  string mission_id = 1;
+  MissionKind kind = 2;
+  repeated Wgs84Position waypoints = 3;
+  double assigned_altitude_m = 4;
+  float progress_pct = 5;
+}
+
+message AuthorityLease {
+  string holder_base_id = 1;
+  uint64 lease_epoch = 2;
+  uint64 expires_at_ms = 3;
+}
+
+message AirTraffic {
+  string icao_hex = 1;
+  string callsign = 2;
+  string source = 3;
+}
+
+message ChargingDock {
+  bool occupied = 1;
+  bool available = 2;
+  double charge_rate_w = 3;
+}
+
+enum GeoShapeKind {
+  GEO_SHAPE_KIND_UNSPECIFIED = 0;
+  GEO_SHAPE_KIND_KEEP_IN = 1;
+  GEO_SHAPE_KIND_KEEP_OUT = 2;
+  GEO_SHAPE_KIND_SEARCH_ZONE = 3;
+  GEO_SHAPE_KIND_JAMMING_ZONE = 4;
+}
+
+// First-class replicated airspace/geofence volume (Lattice GeoShape pattern).
+message GeoShape {
+  GeoShapeKind kind = 1;
+  string label = 2;
+  repeated Wgs84Position polygon = 3;
+  double min_alt_m = 4;
+  double max_alt_m = 5;
+}
+
+// Declarative list of mission plays/behaviors advertised by an asset.
+message TaskCatalog {
+  repeated MissionKind supported_kinds = 1;
+}
+
+enum TaskLifecycleState {
+  TASK_LIFECYCLE_STATE_UNSPECIFIED = 0;
+  TASK_LIFECYCLE_STATE_CREATED = 1;
+  TASK_LIFECYCLE_STATE_SENT = 2;
+  TASK_LIFECYCLE_STATE_ACCEPTED = 3;
+  TASK_LIFECYCLE_STATE_EXECUTING = 4;
+  TASK_LIFECYCLE_STATE_SUCCEEDED = 5;
+  TASK_LIFECYCLE_STATE_FAILED = 6;
+  TASK_LIFECYCLE_STATE_CANCELLED = 7;
+}
+
+message TaskStatus {
+  string task_id = 1;
+  MissionKind kind = 2;
+  TaskLifecycleState state = 3;
+  float progress_pct = 4;
+  string detail = 5;
+}
+
+// Track and entity provenance + correlation lineage (aliases/contributing sensors).
+message Provenance {
+  string source_sensor = 1;
+  uint64 observed_at_ms = 2;
+  repeated string contributing_ids = 3;
+}

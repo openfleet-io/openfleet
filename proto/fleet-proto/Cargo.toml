@@ -1,0 +1,15 @@
+[package]
+name = "fleet-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Open Entity-Component Protobuf specification for autonomous ISR drone fleets"
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+serde.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true

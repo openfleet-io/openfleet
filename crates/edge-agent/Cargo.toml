@@ -1,0 +1,32 @@
+[package]
+name = "fleet-edge-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardware-agnostic onboard edge autonomy runtime with Safety/Energy Guard, Zenoh, and MCAP recording"
+
+[[bin]]
+name = "fleet-demo"
+path = "src/bin/fleet_demo.rs"
+
+[[bin]]
+name = "fleet-edge-agent"
+path = "src/bin/edge_agent.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+fleet-common.workspace = true
+fleet-mock-sim.workspace = true
+fleet-net-chaos.workspace = true
+fleet-proto.workspace = true
+mavlink.workspace = true
+mcap.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zenoh.workspace = true

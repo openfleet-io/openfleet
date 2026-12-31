@@ -1,0 +1,10 @@
+[package]
+name = "fleet-mock-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust 30-second kinematic multi-drone simulator with wind and energy physics"
+
+[dependencies]
+fleet-common.workspace = true
+fleet-proto.workspace = true

@@ -1,0 +1,44 @@
+# Real Autopilot Firmware SITL (ArduCopter MAVLink v2) Multi-Drone Compose
+# Runs 2 real ArduPilot ArduCopter SITL instances (TCP 5760 / 5770) at the
+# OpenFleet default origin (37.4275, -122.1697) so real `fleet-edge-agent --fc mavlink`
+# binaries can fly real autopilot firmware under the OpenFleet C2 Tactical Map!
+#
+# Usage (Linux, WSL2, or macOS with OrbStack / Docker Desktop):
+#   docker compose -f sim/docker-compose.sitl.yml up -d
+#   cargo run --bin fleet-keygen -- --mission-id sitl-01 --out logs/mission_keys.json
+#   cargo run --bin fleet-c2-gateway -- --with-sim false --keys logs/mission_keys.json
+#   cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5760 --keys logs/mission_keys.json
+#   cargo run --bin fleet-edge-agent -- --drone-id drone-2 --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5770 --keys logs/mission_keys.json
+
+services:
+  arducopter-sitl-1:
+    image: radarku/ardupilot-sitl:latest
+    platform: linux/amd64
+    container_name: openfleet-sitl-1
+    environment:
+      - VEHICLE=ArduCopter
+      - LAT=37.4275
+      - LON=-122.1697
+      - ALT=30
+      - DIR=0
+      - INSTANCE=0
+      - SYSID=1
+    ports:
+      - "0.0.0.0:5760:5760"
+      - "0.0.0.0:14550:14550/udp"
+
+  arducopter-sitl-2:
+    image: radarku/ardupilot-sitl:latest
+    platform: linux/amd64
+    container_name: openfleet-sitl-2
+    environment:
+      - VEHICLE=ArduCopter
+      - LAT=37.4276
+      - LON=-122.1695
+      - ALT=30
+      - DIR=0
+      - INSTANCE=1
+      - SYSID=2
+    ports:
+      - "0.0.0.0:5770:5770"
+      - "0.0.0.0:14551:14550/udp"

@@ -1,0 +1,28 @@
+[package]
+name = "fleet-c2-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline-first C2 Base Gateway: Zenoh Router, CRDT Entity Store, Track Fusion, Ed25519 Geo-Lease, DDIL Chaos & CoT Interop"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+fleet-common.workspace = true
+fleet-cot-bridge.workspace = true
+fleet-edge-agent.workspace = true
+fleet-mock-sim.workspace = true
+fleet-net-chaos.workspace = true
+fleet-proto.workspace = true
+prost.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zenoh.workspace = true

@@ -1,0 +1,20 @@
+# Multi-stage OpenFleet C2 Gateway + 4-Drone MockSim container
+FROM rust:1.85-bookworm AS builder
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY proto/ ./proto/
+COPY crates/ ./crates/
+COPY extensions/ ./extensions/
+
+RUN cargo build --release --bin fleet-c2-gateway --bin fleet-keygen
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=builder /app/target/release/fleet-c2-gateway /usr/local/bin/fleet-c2-gateway
+COPY --from=builder /app/target/release/fleet-keygen /usr/local/bin/fleet-keygen
+RUN mkdir -p /app/logs
+
+EXPOSE 8080
+ENTRYPOINT ["fleet-c2-gateway", "--bind", "0.0.0.0:8080", "--base-id", "base-alpha", "--with-sim"]

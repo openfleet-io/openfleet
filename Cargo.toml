@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "proto/fleet-proto",
+    "crates/common",
+    "crates/mock-sim",
+    "crates/net-chaos",
+    "crates/edge-agent",
+    "crates/c2-gateway",
+    "extensions/cot-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+mavlink = { version = "0.21", default-features = false, features = ["std", "transport-udp", "transport-tcp", "dialect-common"] }
+mcap = "0.17"
+prost = "0.13"
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+zenoh = "1"
+
+fleet-proto = { path = "proto/fleet-proto" }
+fleet-common = { path = "crates/common" }
+fleet-mock-sim = { path = "crates/mock-sim" }
+fleet-net-chaos = { path = "crates/net-chaos" }
+fleet-edge-agent = { path = "crates/edge-agent" }
+fleet-cot-bridge = { path = "extensions/cot-bridge" }

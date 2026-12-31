@@ -1,0 +1,11 @@
+[package]
+name = "fleet-net-chaos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DDIL network chaos engine: cellular dead zones, RF mesh range, airborne relays, and multi-hop topology"
+
+[dependencies]
+fleet-common.workspace = true
+fleet-proto.workspace = true
+serde.workspace = true
