@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#050811"/>
+    </linearGradient>
+    <linearGradient id="lead" x1="32" y1="10" x2="32" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="16" y1="30" x2="48" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark tactical tile -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Subtle radar range rings -->
+  <circle cx="32" cy="34" r="22" stroke="#22D3EE" stroke-opacity="0.16" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <circle cx="32" cy="34" r="13" stroke="#10B981" stroke-opacity="0.24" stroke-width="1.2"/>
+
+  <!-- Decentralized RF mesh links between fleet nodes -->
+  <path d="M32 24 L17 44 M32 24 L47 44 M17 44 L47 44" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.85"/>
+
+  <!-- Lead autonomous aircraft (top apex) -->
+  <path d="M32 10 L41 28 L32 24 L23 28 Z" fill="url(#lead)"/>
+
+  <!-- Left & right wingman aircraft -->
+  <path d="M17 34 L24 47 L17 44.2 L10 47 Z" fill="url(#wing)"/>
+  <path d="M47 34 L54 47 L47 44.2 L40 47 Z" fill="url(#wing)"/>
+
+  <!-- Central C2 mesh relay core -->
+  <circle cx="32" cy="38" r="3.4" fill="#10B981"/>
+  <circle cx="32" cy="38" r="1.4" fill="#ECFDF5"/>
+</svg>

@@ -427,7 +427,7 @@ export default function App() {
       {/* Top Tactical Status Bar */}
       <header className="top-bar">
         <div className="brand">
-          <span className="brand-dot" />
+          <img src="/favicon.svg" alt="OpenFleet" className="brand-logo" />
           <span className="brand-title">OPENFLEET C2</span>
           <span className={`pill ${activeBase === 'base-alpha' ? 'pill-blue' : 'pill-purple'}`}>
             {activeBase === 'base-alpha' ? 'BASE-ALPHA (FIELD)' : 'BASE-BRAVO (HQ)'}
