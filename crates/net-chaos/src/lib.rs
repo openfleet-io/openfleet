@@ -243,10 +243,21 @@ mod tests {
     #[test]
     fn airborne_relay_bridges_disconnected_drone_during_cellular_blackout() {
         let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
-        let base = LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 };
+        let base = LocalEnuPosition {
+            east_m: 0.0,
+            north_m: 0.0,
+            up_m: 0.0,
+        };
         let mut drones = HashMap::new();
         // Far drone at 350m (> 200m RF range)
-        drones.insert("drone-far".into(), LocalEnuPosition { east_m: 350.0, north_m: 0.0, up_m: 40.0 });
+        drones.insert(
+            "drone-far".into(),
+            LocalEnuPosition {
+                east_m: 350.0,
+                north_m: 0.0,
+                up_m: 40.0,
+            },
+        );
 
         let cfg = ChaosConfig {
             cellular_enabled: false,
@@ -259,28 +270,60 @@ mod tests {
         assert!(!topo1.nodes["drone-far"].can_reach_base);
 
         // Deploy airborne relay at midpoint (175m) at 85m altitude -> 2-hop connection restored!
-        drones.insert("drone-relay".into(), LocalEnuPosition { east_m: 175.0, north_m: 0.0, up_m: 85.0 });
+        drones.insert(
+            "drone-relay".into(),
+            LocalEnuPosition {
+                east_m: 175.0,
+                north_m: 0.0,
+                up_m: 85.0,
+            },
+        );
         let topo2 = compute_mesh_topology(origin, "base-alpha", &base, &drones, &cfg);
         assert!(topo2.nodes["drone-far"].can_reach_base);
         assert_eq!(topo2.nodes["drone-far"].hop_count, 2);
-        assert_eq!(topo2.nodes["drone-far"].bearer, LinkBearer::AirborneRelay as i32);
+        assert_eq!(
+            topo2.nodes["drone-far"].bearer,
+            LinkBearer::AirborneRelay as i32
+        );
     }
 
     #[test]
     fn cellular_dead_zone_and_killed_drone_exclusion() {
         let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
-        let base = LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 };
+        let base = LocalEnuPosition {
+            east_m: 0.0,
+            north_m: 0.0,
+            up_m: 0.0,
+        };
         let dz_corners = [(-50.0, 250.0), (50.0, 250.0), (50.0, 350.0), (-50.0, 350.0)]
             .iter()
             .map(|&(e, n)| {
-                let w = origin.enu_to_wgs84(&LocalEnuPosition { east_m: e, north_m: n, up_m: 0.0 });
+                let w = origin.enu_to_wgs84(&LocalEnuPosition {
+                    east_m: e,
+                    north_m: n,
+                    up_m: 0.0,
+                });
                 [w.lon_deg, w.lat_deg]
             })
             .collect();
 
         let mut drones = HashMap::new();
-        drones.insert("drone-in-dz".into(), LocalEnuPosition { east_m: 0.0, north_m: 300.0, up_m: 40.0 });
-        drones.insert("drone-dead".into(), LocalEnuPosition { east_m: 0.0, north_m: 150.0, up_m: 85.0 });
+        drones.insert(
+            "drone-in-dz".into(),
+            LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 300.0,
+                up_m: 40.0,
+            },
+        );
+        drones.insert(
+            "drone-dead".into(),
+            LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 150.0,
+                up_m: 85.0,
+            },
+        );
 
         let mut cfg = ChaosConfig {
             cellular_enabled: true,
@@ -292,6 +335,9 @@ mod tests {
         let topo = compute_mesh_topology(origin, "base-alpha", &base, &drones, &cfg);
         // drone-dead cannot relay, and drone-in-dz is inside cellular dead zone beyond 200m RF.
         assert!(!topo.nodes["drone-in-dz"].can_reach_base);
-        assert_eq!(topo.nodes["drone-dead"].bearer, LinkBearer::Disconnected as i32);
+        assert_eq!(
+            topo.nodes["drone-dead"].bearer,
+            LinkBearer::Disconnected as i32
+        );
     }
 }

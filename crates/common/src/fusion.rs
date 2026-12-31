@@ -110,7 +110,11 @@ mod tests {
             id: "track-1".into(),
             origin_node_id: node.into(),
             pose: Some(Pose {
-                local_enu: Some(LocalEnuPosition { east_m: e, north_m: n, up_m: 0.0 }),
+                local_enu: Some(LocalEnuPosition {
+                    east_m: e,
+                    north_m: n,
+                    up_m: 0.0,
+                }),
                 position_std_m: std_m,
                 ..Default::default()
             }),

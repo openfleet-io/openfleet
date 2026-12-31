@@ -4,14 +4,15 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, ClassVar
 
 from openfleet_sdk import OpenFleetClient
 
 
 class _MockGatewayHandler(BaseHTTPRequestHandler):
-    requests_log = []
+    requests_log: ClassVar[list[tuple[str, str, Any]]] = []
 
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         self.__class__.requests_log.append(("GET", self.path, None))
         if self.path == "/api/state":
             payload = {
@@ -39,13 +40,13 @@ class _MockGatewayHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
         self.__class__.requests_log.append(("POST", self.path, body))
         self._send_json({"id": "ext-123456", "status": "published"})
 
-    def do_DELETE(self):  # noqa: N802
+    def do_DELETE(self):
         self.__class__.requests_log.append(("DELETE", self.path, None))
         self._send_json({"deleted": self.path.rsplit("/", 1)[-1]})
 
@@ -56,7 +57,7 @@ class _MockGatewayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def log_message(self, format, *args):  # noqa: A002
+    def log_message(self, format, *args):
         return
 
 

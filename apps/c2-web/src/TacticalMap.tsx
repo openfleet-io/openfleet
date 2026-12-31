@@ -102,7 +102,11 @@ export default function TacticalMap({
   const mapRef = useRef<maplibregl.Map | null>(null);
   const overlayRef = useRef<MapboxOverlay | null>(null);
   const onMapClickRef = useRef(onMapClick);
-  onMapClickRef.current = onMapClick;
+  const initialOriginRef = useRef(origin);
+
+  useEffect(() => {
+    onMapClickRef.current = onMapClick;
+  }, [onMapClick]);
 
   // Offline-safe tactical 100m grid + Base Station RF direct range ring.
   const { gridLines, rfRing } = useMemo(() => {
@@ -139,11 +143,12 @@ export default function TacticalMap({
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
+    const [initLon, initLat] = initialOriginRef.current;
 
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: DARK_TACTICAL_STYLE,
-      center: [origin[0] + 0.0008, origin[1] + 0.0014],
+      center: [initLon + 0.0008, initLat + 0.0014],
       zoom: 15.5,
       pitch: 42,
       bearing: -12,

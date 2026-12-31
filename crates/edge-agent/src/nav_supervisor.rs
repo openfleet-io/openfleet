@@ -118,7 +118,10 @@ mod tests {
         assert!(saw_vio, "expected automatic failover to VIO_OPTICAL");
         assert!(saw_trn, "expected Terrain-Relative Navigation fix lock");
         assert_eq!(sup.source(), NavSource::TerrainMatched);
-        assert!(sup.position_std_m() < 2.0, "TRN must bound position uncertainty");
+        assert!(
+            sup.position_std_m() < 2.0,
+            "TRN must bound position uncertainty"
+        );
 
         // Clear jamming: after consistency check, cleanly returns to GPS_STD.
         let mut recovered = false;

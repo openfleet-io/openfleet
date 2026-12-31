@@ -209,7 +209,9 @@ impl MockDroneSim {
                 } else {
                     self.pos_enu = target;
                     self.vel_enu = (0.0, 0.0, 0.0);
-                    if self.mode == FlightMode::Land || (self.mode == FlightMode::Rtb && self.pos_enu.up_m <= 0.3) {
+                    if self.mode == FlightMode::Land
+                        || (self.mode == FlightMode::Rtb && self.pos_enu.up_m <= 0.3)
+                    {
                         self.armed = false;
                         self.mode = FlightMode::Disarmed;
                         self.target_enu = None;
@@ -256,7 +258,8 @@ impl MockDroneSim {
             self.last_total_w = 0.0;
             if self.remaining_wh < self.cfg.battery_capacity_wh {
                 let charge_wh = 240.0 * (dt_s / 3600.0);
-                self.remaining_wh = (self.remaining_wh + charge_wh).min(self.cfg.battery_capacity_wh);
+                self.remaining_wh =
+                    (self.remaining_wh + charge_wh).min(self.cfg.battery_capacity_wh);
                 if self.remaining_wh / self.cfg.battery_capacity_wh < 0.99 {
                     self.status_note = "charging-on-dock".into();
                 } else {
@@ -271,8 +274,14 @@ impl MockDroneSim {
         }
     }
 
-    pub fn snapshot(&self, geofence_ok: bool, required_rtb_wh: f64, time_to_rtb_s: f64) -> DroneTelemetry {
-        let battery_pct = (self.remaining_wh / self.cfg.battery_capacity_wh * 100.0).clamp(0.0, 100.0);
+    pub fn snapshot(
+        &self,
+        geofence_ok: bool,
+        required_rtb_wh: f64,
+        time_to_rtb_s: f64,
+    ) -> DroneTelemetry {
+        let battery_pct =
+            (self.remaining_wh / self.cfg.battery_capacity_wh * 100.0).clamp(0.0, 100.0);
         // 6S LiPo approximate voltage curve (25.2V full -> 21.0V empty).
         let voltage_v = 21.0 + 4.2 * (battery_pct / 100.0);
         let groundspeed_mps = (self.vel_enu.0.powi(2) + self.vel_enu.1.powi(2)).sqrt();
@@ -337,7 +346,11 @@ mod tests {
 
     #[test]
     fn takeoff_transit_land_and_perch_power_savings() {
-        let home = LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 };
+        let home = LocalEnuPosition {
+            east_m: 0.0,
+            north_m: 0.0,
+            up_m: 0.0,
+        };
         let mut sim = MockDroneSim::new(MockDroneConfig::default_for("drone-1", home));
         // Zero/negative dt must not produce NaN.
         sim.step(0.0);
@@ -351,7 +364,10 @@ mod tests {
         assert!((sim.pos_enu().up_m - 30.0).abs() < 0.5);
         let flying_snap = sim.snapshot(true, 10.0, 600.0);
         let flying_w = flying_snap.power.voltage_v * flying_snap.power.current_a;
-        assert!(flying_w > 150.0, "expected realistic hover/climb wattage, got {flying_w}");
+        assert!(
+            flying_w > 150.0,
+            "expected realistic hover/climb wattage, got {flying_w}"
+        );
 
         // Switch to 0W Perch-and-Stare sentinel mode -> power drops to ~6.5W compute/radio.
         sim.perch_and_stare();
@@ -359,6 +375,9 @@ mod tests {
         let perch_snap = sim.snapshot(true, 0.0, 3600.0);
         let perch_w = perch_snap.power.voltage_v * perch_snap.power.current_a;
         assert!(!perch_snap.flight_status.armed);
-        assert!(perch_w < 10.0, "expected 0W propulsion perch draw < 10W, got {perch_w}");
+        assert!(
+            perch_w < 10.0,
+            "expected 0W propulsion perch draw < 10W, got {perch_w}"
+        );
     }
 }

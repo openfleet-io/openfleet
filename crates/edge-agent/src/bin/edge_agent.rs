@@ -8,7 +8,9 @@ use fleet_common::auth::Ed25519KeyringVerifier;
 use fleet_common::geo::GeoOrigin;
 use fleet_common::security::{generate_payload_cipher, CipherSuite, MissionKeyBundle};
 use fleet_edge_agent::flight_controller::MockSimController;
-use fleet_edge_agent::live_agent::{DdilSimContext, LiveEdgeAgent, SharedDdilContext, SharedTargetWorld};
+use fleet_edge_agent::live_agent::{
+    DdilSimContext, LiveEdgeAgent, SharedDdilContext, SharedTargetWorld,
+};
 use fleet_edge_agent::mavlink_fc::{AutopilotStack, MavlinkConfig, MavlinkController};
 use fleet_edge_agent::safety_guard::{EnergyGuardConfig, Geofence3d, SafetyEnergyGuard};
 use fleet_mock_sim::MockDroneConfig;
@@ -150,7 +152,11 @@ async fn main() -> Result<()> {
             info!(drone = %args.drone_id, "Launching EdgeAgent with MockSim driver");
             let cfg = MockDroneConfig::default_for(
                 &args.drone_id,
-                LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 },
+                LocalEnuPosition {
+                    east_m: 0.0,
+                    north_m: 0.0,
+                    up_m: 0.0,
+                },
             );
             let fc = MockSimController::new(cfg);
             let agent = LiveEdgeAgent::new(

@@ -524,8 +524,8 @@ impl MissionKeyBundle {
     pub fn base_verifying_keys(&self) -> Result<HashMap<String, VerifyingKey>, SecurityError> {
         let mut out = HashMap::new();
         for (id, hex_pk) in &self.base_public_keys_hex {
-            let bytes = hex::decode(hex_pk)
-                .map_err(|e| SecurityError::InvalidKeyBundle(e.to_string()))?;
+            let bytes =
+                hex::decode(hex_pk).map_err(|e| SecurityError::InvalidKeyBundle(e.to_string()))?;
             let pk_bytes: [u8; 32] = bytes.try_into().map_err(|_| {
                 SecurityError::InvalidKeyBundle("Ed25519 pubkey must be 32 bytes".into())
             })?;
@@ -540,8 +540,8 @@ impl MissionKeyBundle {
     pub fn base_signing_keys(&self) -> Result<HashMap<String, SigningKey>, SecurityError> {
         let mut out = HashMap::new();
         for (id, hex_sk) in &self.base_private_keys_hex {
-            let bytes = hex::decode(hex_sk)
-                .map_err(|e| SecurityError::InvalidKeyBundle(e.to_string()))?;
+            let bytes =
+                hex::decode(hex_sk).map_err(|e| SecurityError::InvalidKeyBundle(e.to_string()))?;
             let sk_bytes: [u8; 32] = bytes.try_into().map_err(|_| {
                 SecurityError::InvalidKeyBundle("Ed25519 privkey must be 32 bytes".into())
             })?;
@@ -621,7 +621,9 @@ mod tests {
         let now = 1_750_000_000_000u64;
 
         // First delivery passes.
-        assert!(guard.check_and_record("base-alpha", now - 500, 101, now).is_ok());
+        assert!(guard
+            .check_and_record("base-alpha", now - 500, 101, now)
+            .is_ok());
         // Exact replay is blocked.
         assert!(matches!(
             guard.check_and_record("base-alpha", now - 400, 101, now),
@@ -651,7 +653,9 @@ mod tests {
             CipherSuite::Aes256Gcm,
         );
 
-        let cipher = bundle.to_payload_cipher().expect("valid AES-256-GCM cipher");
+        let cipher = bundle
+            .to_payload_cipher()
+            .expect("valid AES-256-GCM cipher");
         assert_eq!(cipher.suite(), CipherSuite::Aes256Gcm);
         let mut short_aes = [0u8; 10];
         short_aes[0] = CipherSuite::Aes256Gcm.id();

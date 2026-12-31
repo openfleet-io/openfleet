@@ -45,7 +45,9 @@ impl AutopilotStack {
             "auto" => Ok(Self::Auto),
             "px4" => Ok(Self::Px4),
             "ardupilot" | "arducopter" | "apm" => Ok(Self::ArduPilot),
-            other => anyhow::bail!("unsupported autopilot stack '{other}' (use auto, px4, or ardupilot)"),
+            other => {
+                anyhow::bail!("unsupported autopilot stack '{other}' (use auto, px4, or ardupilot)")
+            }
         }
     }
 }
@@ -107,8 +109,16 @@ struct MavTelemetryState {
 impl Default for MavTelemetryState {
     fn default() -> Self {
         Self {
-            pos_enu: LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 },
-            home_enu: LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 },
+            pos_enu: LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            },
+            home_enu: LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            },
             home_known: false,
             position_telemetry_seen: false,
             global_override: None,
@@ -160,8 +170,9 @@ impl Drop for MavlinkController {
 
 impl MavlinkController {
     pub fn connect(cfg: MavlinkConfig) -> Result<Self> {
-        let raw_conn = mavlink::connect::<MavMessage>(&cfg.endpoint)
-            .map_err(|e| anyhow::anyhow!("failed to open MAVLink endpoint '{}': {e}", cfg.endpoint))?;
+        let raw_conn = mavlink::connect::<MavMessage>(&cfg.endpoint).map_err(|e| {
+            anyhow::anyhow!("failed to open MAVLink endpoint '{}': {e}", cfg.endpoint)
+        })?;
         let conn: Arc<Box<dyn MavConnection<MavMessage> + Send + Sync>> =
             Arc::new(Box::new(raw_conn));
         let state = Arc::new(RwLock::new(MavTelemetryState::default()));
@@ -217,12 +228,12 @@ impl MavlinkController {
     /// (required by ArduPilot on TELEM/TCP links where default stream rates may be 0).
     fn request_ardupilot_streams(&mut self) -> Result<()> {
         const STREAMS: &[(f32, f32)] = &[
-            (32.0, 100_000.0),   // LOCAL_POSITION_NED @ 10 Hz
-            (33.0, 100_000.0),   // GLOBAL_POSITION_INT @ 10 Hz
-            (1.0, 500_000.0),    // SYS_STATUS @ 2 Hz
-            (24.0, 500_000.0),   // GPS_RAW_INT @ 2 Hz
+            (32.0, 100_000.0),    // LOCAL_POSITION_NED @ 10 Hz
+            (33.0, 100_000.0),    // GLOBAL_POSITION_INT @ 10 Hz
+            (1.0, 500_000.0),     // SYS_STATUS @ 2 Hz
+            (24.0, 500_000.0),    // GPS_RAW_INT @ 2 Hz
             (242.0, 2_000_000.0), // HOME_POSITION @ 0.5 Hz
-            (245.0, 500_000.0),  // EXTENDED_SYS_STATE @ 2 Hz
+            (245.0, 500_000.0),   // EXTENDED_SYS_STATE @ 2 Hz
         ];
         for &(msg_id, interval_us) in STREAMS {
             self.send_command_long(
@@ -339,7 +350,11 @@ impl MavlinkController {
             .state
             .read()
             .map(|s| s.home_enu)
-            .unwrap_or(LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 });
+            .unwrap_or(LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            });
 
         let typemask = PositionTargetTypemask::POSITION_TARGET_TYPEMASK_VX_IGNORE
             | PositionTargetTypemask::POSITION_TARGET_TYPEMASK_VY_IGNORE
@@ -392,7 +407,9 @@ fn apply_mavlink_message(
             if sender_sysid > 0 {
                 st.observed_sysid = Some(sender_sysid);
             }
-            st.armed = hb.base_mode.contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
+            st.armed = hb
+                .base_mode
+                .contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
             st.custom_mode = hb.custom_mode;
             st.last_heartbeat = Some(Instant::now());
             match hb.autopilot {
@@ -513,7 +530,11 @@ impl FlightController for MavlinkController {
         )?;
         if let Ok(mut st) = self.state.write() {
             st.armed = arm;
-            st.mode = if arm { FlightMode::Idle } else { FlightMode::Disarmed };
+            st.mode = if arm {
+                FlightMode::Idle
+            } else {
+                FlightMode::Disarmed
+            };
         }
         if !arm {
             self.offboard_requested = false;
@@ -541,7 +562,12 @@ impl FlightController for MavlinkController {
                 let _ = self.request_ardupilot_streams();
                 self.ensure_guided_or_offboard(&target).await?;
                 for i in 0..10 {
-                    if self.state.read().map(|s| s.custom_mode == 4).unwrap_or(false) {
+                    if self
+                        .state
+                        .read()
+                        .map(|s| s.custom_mode == 4)
+                        .unwrap_or(false)
+                    {
                         break;
                     }
                     if i == 5 {
@@ -685,7 +711,12 @@ impl FlightController for MavlinkController {
         self.state.read().unwrap().pos_enu
     }
 
-    fn snapshot(&self, geofence_ok: bool, required_rtb_wh: f64, time_to_rtb_s: f64) -> DroneTelemetry {
+    fn snapshot(
+        &self,
+        geofence_ok: bool,
+        required_rtb_wh: f64,
+        time_to_rtb_s: f64,
+    ) -> DroneTelemetry {
         let st = self.state.read().unwrap();
         let remaining_wh = self.cfg.battery_capacity_wh * (st.battery_pct / 100.0);
         let global = st
@@ -783,7 +814,11 @@ mod tests {
         // Trigger PX4 takeoff (pre-streams setpoints -> DO_SET_MODE OFFBOARD -> ARM) + ENU goto.
         fc.takeoff(30.0).await.expect("send px4 takeoff");
         fc.goto_enu(
-            LocalEnuPosition { east_m: 40.0, north_m: 120.0, up_m: 35.0 },
+            LocalEnuPosition {
+                east_m: 40.0,
+                north_m: 120.0,
+                up_m: 35.0,
+            },
             10.0,
             FlightMode::Search,
             PowerMode::SearchAdaptive,
@@ -834,7 +869,10 @@ mod tests {
         );
         assert!(saw_offboard_mode, "expected MAV_CMD_DO_SET_MODE OFFBOARD");
         assert!(saw_arm, "expected MAV_CMD_COMPONENT_ARM_DISARM over UDP");
-        assert!(saw_ned_goto, "expected SET_POSITION_TARGET_LOCAL_NED over UDP");
+        assert!(
+            saw_ned_goto,
+            "expected SET_POSITION_TARGET_LOCAL_NED over UDP"
+        );
 
         // Verify ArduPilot auto-detection, HOME_POSITION, COMMAND_ACK, and NED->ENU telemetry ingestion.
         let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);

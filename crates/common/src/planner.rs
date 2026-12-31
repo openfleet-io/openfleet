@@ -212,12 +212,7 @@ mod tests {
     #[test]
     fn area_search_splits_polygon_weighted_by_energy_with_deconflicted_altitudes() {
         let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
-        let corners_enu = [
-            (0.0, 0.0),
-            (200.0, 0.0),
-            (200.0, 200.0),
-            (0.0, 200.0),
-        ];
+        let corners_enu = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)];
         let poly: Vec<Wgs84Position> = corners_enu
             .iter()
             .map(|&(e, n)| {
@@ -230,8 +225,14 @@ mod tests {
             .collect();
 
         let fleet = vec![
-            FleetCandidate { drone_id: "drone-1".into(), usable_wh: 90.0 },
-            FleetCandidate { drone_id: "drone-2".into(), usable_wh: 30.0 },
+            FleetCandidate {
+                drone_id: "drone-1".into(),
+                usable_wh: 90.0,
+            },
+            FleetCandidate {
+                drone_id: "drone-2".into(),
+                usable_wh: 30.0,
+            },
         ];
 
         let plan = plan_area_search("m-1", origin, &poly, &fleet, 25.0, 35.0, 10.0);
@@ -257,16 +258,26 @@ mod tests {
             })
             .collect();
         let fleet = vec![
-            FleetCandidate { drone_id: "d1".into(), usable_wh: 50.0 },
-            FleetCandidate { drone_id: "d2".into(), usable_wh: 50.0 },
+            FleetCandidate {
+                drone_id: "d1".into(),
+                usable_wh: 50.0,
+            },
+            FleetCandidate {
+                drone_id: "d2".into(),
+                usable_wh: 50.0,
+            },
         ];
         let plan = plan_perimeter_patrol("patrol-1", origin, &poly, &fleet, 40.0, 10.0);
         assert_eq!(plan.len(), 2);
         // Closed loop has N + 1 waypoints (start == end).
         assert_eq!(plan[0].task.waypoints.len(), 5);
-        assert!((plan[0].task.waypoints[0].lat_deg - plan[0].task.waypoints[4].lat_deg).abs() < 1e-6);
+        assert!(
+            (plan[0].task.waypoints[0].lat_deg - plan[0].task.waypoints[4].lat_deg).abs() < 1e-6
+        );
         // Second drone starts offset around the perimeter.
-        assert!((plan[0].task.waypoints[0].lon_deg - plan[1].task.waypoints[0].lon_deg).abs() > 1e-5);
+        assert!(
+            (plan[0].task.waypoints[0].lon_deg - plan[1].task.waypoints[0].lon_deg).abs() > 1e-5
+        );
     }
 
     #[test]

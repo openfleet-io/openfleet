@@ -108,16 +108,44 @@ mod tests {
             alt_rel_m: 40.0,
         };
         let mut bundles = vec![
-            SearchBundle { lane_id: 0, waypoints: vec![wp], completed: true, owner_drone_id: Some("drone-2".into()) },
-            SearchBundle { lane_id: 1, waypoints: vec![wp], completed: false, owner_drone_id: Some("drone-2".into()) },
-            SearchBundle { lane_id: 2, waypoints: vec![wp], completed: false, owner_drone_id: Some("drone-2".into()) },
-            SearchBundle { lane_id: 3, waypoints: vec![wp], completed: false, owner_drone_id: Some("drone-1".into()) },
+            SearchBundle {
+                lane_id: 0,
+                waypoints: vec![wp],
+                completed: true,
+                owner_drone_id: Some("drone-2".into()),
+            },
+            SearchBundle {
+                lane_id: 1,
+                waypoints: vec![wp],
+                completed: false,
+                owner_drone_id: Some("drone-2".into()),
+            },
+            SearchBundle {
+                lane_id: 2,
+                waypoints: vec![wp],
+                completed: false,
+                owner_drone_id: Some("drone-2".into()),
+            },
+            SearchBundle {
+                lane_id: 3,
+                waypoints: vec![wp],
+                completed: false,
+                owner_drone_id: Some("drone-1".into()),
+            },
         ];
 
         // drone-2 died; drone-1 (80 Wh) and drone-3 (40 Wh) survive.
         let survivors = vec![
-            CbbaBidder { drone_id: "drone-1".into(), usable_wh: 80.0, current_load: 1 },
-            CbbaBidder { drone_id: "drone-3".into(), usable_wh: 40.0, current_load: 0 },
+            CbbaBidder {
+                drone_id: "drone-1".into(),
+                usable_wh: 80.0,
+                current_load: 1,
+            },
+            CbbaBidder {
+                drone_id: "drone-3".into(),
+                usable_wh: 40.0,
+                current_load: 0,
+            },
         ];
 
         let plan = reallocate_unclaimed_lanes(&mut bundles, &survivors);

@@ -58,7 +58,8 @@ async fn main() -> Result<()> {
                         (&entity.pose, &entity.power, &entity.flight_status)
                     {
                         if let Some(enu) = &pose.local_enu {
-                            let mode = FlightMode::try_from(status.mode).unwrap_or(FlightMode::Unspecified);
+                            let mode = FlightMode::try_from(status.mode)
+                                .unwrap_or(FlightMode::Unspecified);
                             info!(
                                 drone = %entity.id,
                                 mode = ?mode,
@@ -84,32 +85,76 @@ async fn main() -> Result<()> {
     let fleet_plans = vec![
         (
             "drone-1",
-            LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 },
+            LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            },
             35.0,
             vec![
-                LocalEnuPosition { east_m: 120.0, north_m: 0.0, up_m: 35.0 },
-                LocalEnuPosition { east_m: 120.0, north_m: 80.0, up_m: 35.0 },
-                LocalEnuPosition { east_m: 0.0, north_m: 80.0, up_m: 35.0 },
+                LocalEnuPosition {
+                    east_m: 120.0,
+                    north_m: 0.0,
+                    up_m: 35.0,
+                },
+                LocalEnuPosition {
+                    east_m: 120.0,
+                    north_m: 80.0,
+                    up_m: 35.0,
+                },
+                LocalEnuPosition {
+                    east_m: 0.0,
+                    north_m: 80.0,
+                    up_m: 35.0,
+                },
             ],
         ),
         (
             "drone-2",
-            LocalEnuPosition { east_m: 15.0, north_m: 0.0, up_m: 0.0 },
+            LocalEnuPosition {
+                east_m: 15.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            },
             45.0,
             vec![
-                LocalEnuPosition { east_m: -100.0, north_m: 40.0, up_m: 45.0 },
-                LocalEnuPosition { east_m: -100.0, north_m: 140.0, up_m: 45.0 },
+                LocalEnuPosition {
+                    east_m: -100.0,
+                    north_m: 40.0,
+                    up_m: 45.0,
+                },
+                LocalEnuPosition {
+                    east_m: -100.0,
+                    north_m: 140.0,
+                    up_m: 45.0,
+                },
                 // Deliberately include an unsafe 200m altitude waypoint to verify SafetyGuard rejection!
-                LocalEnuPosition { east_m: -50.0, north_m: 140.0, up_m: 200.0 },
+                LocalEnuPosition {
+                    east_m: -50.0,
+                    north_m: 140.0,
+                    up_m: 200.0,
+                },
             ],
         ),
         (
             "drone-3",
-            LocalEnuPosition { east_m: 30.0, north_m: 0.0, up_m: 0.0 },
+            LocalEnuPosition {
+                east_m: 30.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            },
             55.0,
             vec![
-                LocalEnuPosition { east_m: 80.0, north_m: -90.0, up_m: 55.0 },
-                LocalEnuPosition { east_m: 160.0, north_m: -90.0, up_m: 55.0 },
+                LocalEnuPosition {
+                    east_m: 80.0,
+                    north_m: -90.0,
+                    up_m: 55.0,
+                },
+                LocalEnuPosition {
+                    east_m: 160.0,
+                    north_m: -90.0,
+                    up_m: 55.0,
+                },
             ],
         ),
     ];
@@ -122,14 +167,8 @@ async fn main() -> Result<()> {
         let drone_session = session.clone();
         handles.push(tokio::spawn(async move {
             // Sim runs at 20x wall-clock (dt = 0.5s every 25ms) so the full 3-drone mission finishes in ~3s!
-            let mut agent = EdgeAgent::new(
-                id,
-                fc,
-                guard,
-                drone_session,
-                0.5,
-                Duration::from_millis(25),
-            );
+            let mut agent =
+                EdgeAgent::new(id, fc, guard, drone_session, 0.5, Duration::from_millis(25));
             agent.run_demo_mission(alt, wps).await
         }));
     }

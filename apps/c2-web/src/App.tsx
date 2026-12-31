@@ -178,8 +178,14 @@ export default function App() {
   const origin = snapshot?.origin ?? DEFAULT_ORIGIN;
   const cellularOn = snapshot?.chaos?.cellular_enabled ?? true;
   const gpsJammed = snapshot?.chaos?.gps_jamming_enabled ?? false;
-  const killedDrones = snapshot?.chaos?.killed_drones ?? [];
-  const revokedDrones = snapshot?.security?.revoked_drones ?? [];
+  const killedDrones = useMemo(
+    () => snapshot?.chaos?.killed_drones ?? [],
+    [snapshot?.chaos?.killed_drones]
+  );
+  const revokedDrones = useMemo(
+    () => snapshot?.security?.revoked_drones ?? [],
+    [snapshot?.security?.revoked_drones]
+  );
   const inactiveOnMap = useMemo(
     () => Array.from(new Set([...killedDrones, ...revokedDrones])),
     [killedDrones, revokedDrones]

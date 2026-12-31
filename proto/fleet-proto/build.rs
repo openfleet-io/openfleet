@@ -1,8 +1,8 @@
 use std::io::Result;
 
 fn main() -> Result<()> {
-    let protoc_path = protoc_bin_vendored::protoc_bin_path()
-        .expect("failed to locate vendored protoc binary");
+    let protoc_path =
+        protoc_bin_vendored::protoc_bin_path().expect("failed to locate vendored protoc binary");
     std::env::set_var("PROTOC", protoc_path);
 
     let mut config = prost_build::Config::new();

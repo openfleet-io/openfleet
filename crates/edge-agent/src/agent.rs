@@ -156,11 +156,9 @@ impl<F: FlightController> EdgeAgent<F> {
                         phase = "land";
                     }
                     "land" => {
-                        let snap = self.fc.snapshot(
-                            geofence_ok,
-                            eval.required_rtb_wh,
-                            eval.time_to_rtb_s,
-                        );
+                        let snap =
+                            self.fc
+                                .snapshot(geofence_ok, eval.required_rtb_wh, eval.time_to_rtb_s);
                         let entity = self.build_entity(snap);
                         let _ = publisher.put(entity.encode_to_vec()).await;
                         info!(drone = %self.drone_id, "Mission complete, safely landed");

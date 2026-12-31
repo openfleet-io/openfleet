@@ -12,7 +12,7 @@ import json
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 
 @dataclass
@@ -33,13 +33,13 @@ class OpenFleetClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8080") -> None:
         self.base_url = base_url.rstrip("/")
 
-    def get_state(self) -> Dict[str, Any]:
+    def get_state(self) -> dict[str, Any]:
         with urllib.request.urlopen(f"{self.base_url}/api/state", timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def list_drones(self) -> List[DroneState]:
+    def list_drones(self) -> list[DroneState]:
         snap = self.get_state()
-        out: List[DroneState] = []
+        out: list[DroneState] = []
         for e in snap.get("entities", []):
             if e.get("capability") and not e.get("track"):
                 pose = (e.get("pose") or {}).get("global") or {}
@@ -61,40 +61,40 @@ class OpenFleetClient:
         return out
 
     def launch_area_search(
-        self, polygon: List[Tuple[float, float]], lane_spacing_m: float = 45.0
-    ) -> Dict[str, Any]:
+        self, polygon: list[tuple[float, float]], lane_spacing_m: float = 45.0
+    ) -> dict[str, Any]:
         return self._post(
             "/api/missions/search",
             {"polygon": [[lon, lat] for lon, lat in polygon], "lane_spacing_m": lane_spacing_m},
         )
 
-    def deploy_airborne_relay(self) -> Dict[str, Any]:
+    def deploy_airborne_relay(self) -> dict[str, Any]:
         return self._post("/api/fleet/deploy-relay", {})
 
-    def set_cellular_enabled(self, enabled: bool) -> Dict[str, Any]:
+    def set_cellular_enabled(self, enabled: bool) -> dict[str, Any]:
         return self._post("/api/chaos/cellular", {"enabled": enabled})
 
-    def send_command(self, drone_id: str, action: str) -> Dict[str, Any]:
+    def send_command(self, drone_id: str, action: str) -> dict[str, Any]:
         return self._post(f"/api/drones/{drone_id}/command", {"action": action})
 
-    def assign_tracker(self, track_id: str) -> Dict[str, Any]:
+    def assign_tracker(self, track_id: str) -> dict[str, Any]:
         return self._post(f"/api/tracks/{track_id}/assign", {})
 
-    def request_lease_handoff(self, target_base_id: str) -> Dict[str, Any]:
+    def request_lease_handoff(self, target_base_id: str) -> dict[str, Any]:
         return self._post("/api/bases/handoff", {"target_base_id": target_base_id})
 
     def export_atak_cot(self) -> str:
         with urllib.request.urlopen(f"{self.base_url}/api/interop/cot", timeout=5) as resp:
             return resp.read().decode("utf-8")
 
-    def query_entities(self, component: str = "all") -> List[Dict[str, Any]]:
+    def query_entities(self, component: str = "all") -> list[dict[str, Any]]:
         encoded = urllib.parse.quote(component, safe="")
         with urllib.request.urlopen(
             f"{self.base_url}/api/entities?component={encoded}", timeout=5
         ) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def delete_entity(self, entity_id: str) -> Dict[str, Any]:
+    def delete_entity(self, entity_id: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(entity_id, safe="")
         req = urllib.request.Request(
             f"{self.base_url}/api/entities/{encoded}",
@@ -106,11 +106,11 @@ class OpenFleetClient:
     def publish_no_fly_zone(
         self,
         label: str,
-        polygon: List[Tuple[float, float]],
+        polygon: list[tuple[float, float]],
         min_alt_m: float = 0.0,
         max_alt_m: float = 120.0,
         source_sensor: str = "python-airspace-feed",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         return self._post(
             "/api/entities/publish",
             {
@@ -133,7 +133,7 @@ class OpenFleetClient:
         lat_deg: float,
         alt_rel_m: float = 95.0,
         heading_deg: float = 240.0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         return self._post(
             "/api/entities/publish",
             {
@@ -157,7 +157,7 @@ class OpenFleetClient:
         lon_deg: float,
         lat_deg: float,
         source_sensor: str = "ground-thermal-tower",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         return self._post(
             "/api/entities/publish",
             {
@@ -171,12 +171,12 @@ class OpenFleetClient:
             },
         )
 
-    def dispatch_task(self, kind: str, **kwargs: Any) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"kind": kind}
+    def dispatch_task(self, kind: str, **kwargs: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"kind": kind}
         body.update(kwargs)
         return self._post("/api/tasks", body)
 
-    def _post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}{path}",

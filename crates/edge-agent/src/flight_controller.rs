@@ -22,7 +22,12 @@ pub trait FlightController: Send + Sync {
     fn has_reached_target(&self, tolerance_m: f64) -> bool;
     fn home_enu(&self) -> LocalEnuPosition;
     fn pos_enu(&self) -> LocalEnuPosition;
-    fn snapshot(&self, geofence_ok: bool, required_rtb_wh: f64, time_to_rtb_s: f64) -> DroneTelemetry;
+    fn snapshot(
+        &self,
+        geofence_ok: bool,
+        required_rtb_wh: f64,
+        time_to_rtb_s: f64,
+    ) -> DroneTelemetry;
 }
 
 /// Pure-Rust kinematic simulator implementation for zero-dependency onboarding.
@@ -88,7 +93,13 @@ impl FlightController for MockSimController {
         self.sim.pos_enu()
     }
 
-    fn snapshot(&self, geofence_ok: bool, required_rtb_wh: f64, time_to_rtb_s: f64) -> DroneTelemetry {
-        self.sim.snapshot(geofence_ok, required_rtb_wh, time_to_rtb_s)
+    fn snapshot(
+        &self,
+        geofence_ok: bool,
+        required_rtb_wh: f64,
+        time_to_rtb_s: f64,
+    ) -> DroneTelemetry {
+        self.sim
+            .snapshot(geofence_ok, required_rtb_wh, time_to_rtb_s)
     }
 }

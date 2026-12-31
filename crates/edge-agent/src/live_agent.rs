@@ -8,9 +8,7 @@ use fleet_common::cbba::{reallocate_unclaimed_lanes, CbbaBidder, SearchBundle};
 use fleet_common::geo::{enu_horizontal_distance_m, GeoOrigin};
 use fleet_common::hlc::{now_unix_ms, Hlc};
 use fleet_common::planner::point_in_polygon_2d;
-use fleet_common::security::{
-    generate_payload_cipher, CipherSuite, PayloadCipher, ReplayGuard,
-};
+use fleet_common::security::{generate_payload_cipher, CipherSuite, PayloadCipher, ReplayGuard};
 use fleet_common::topics::{command_topic, entity_topic};
 use fleet_net_chaos::{ChaosConfig, MeshTopology};
 use fleet_proto::command_payload::Command;
@@ -581,7 +579,9 @@ impl<F: FlightController> LiveEdgeAgent<F> {
         // Only searching / idle / takeoff drones participate in search-lane healing.
         let is_eligible = matches!(
             self.behavior,
-            ActiveBehavior::Mission { .. } | ActiveBehavior::TakeoffThenMission { .. } | ActiveBehavior::Idle
+            ActiveBehavior::Mission { .. }
+                | ActiveBehavior::TakeoffThenMission { .. }
+                | ActiveBehavior::Idle
         );
         if !is_eligible {
             return Ok(());
@@ -641,11 +641,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
         Ok(())
     }
 
-    async fn step_once(
-        &mut self,
-        dt_s: f64,
-        ent_pub: &zenoh::pubsub::Publisher<'_>,
-    ) -> Result<()> {
+    async fn step_once(&mut self, dt_s: f64, ent_pub: &zenoh::pubsub::Publisher<'_>) -> Result<()> {
         // If simulated airframe failure is active, stop moving and emit no telemetry!
         if self.is_killed() {
             return Ok(());
@@ -721,10 +717,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
             } => {
                 let target_pos = {
                     let world = self.targets.read().unwrap();
-                    world
-                        .iter()
-                        .find(|t| t.id == target_id)
-                        .map(|t| t.pos_enu)
+                    world.iter().find(|t| t.id == target_id).map(|t| t.pos_enu)
                 };
                 if let Some(tpos) = target_pos {
                     orbit_angle_rad += 0.28 * dt_s;
@@ -736,7 +729,12 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                     };
                     if self.guard.validate_target(&desired).is_ok() {
                         self.fc
-                            .goto_enu(desired, 12.0, FlightMode::TrackLoiter, PowerMode::ActiveTrack)
+                            .goto_enu(
+                                desired,
+                                12.0,
+                                FlightMode::TrackLoiter,
+                                PowerMode::ActiveTrack,
+                            )
                             .await?;
                     }
                     self.behavior = ActiveBehavior::TrackTarget {
@@ -751,7 +749,11 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                 let midpoint = {
                     let positions = self.ddil.live_positions.read().unwrap();
                     let killed = self.ddil.chaos.read().unwrap().killed_drones.clone();
-                    let base = LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 };
+                    let base = LocalEnuPosition {
+                        east_m: 0.0,
+                        north_m: 0.0,
+                        up_m: 0.0,
+                    };
                     positions
                         .iter()
                         .filter(|(id, _)| *id != &self.drone_id && !killed.contains(*id))
@@ -772,7 +774,12 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                 };
                 if self.guard.validate_target(&midpoint).is_ok() {
                     self.fc
-                        .goto_enu(midpoint, 12.0, FlightMode::CommsRelay, PowerMode::TransitLowPower)
+                        .goto_enu(
+                            midpoint,
+                            12.0,
+                            FlightMode::CommsRelay,
+                            PowerMode::TransitLowPower,
+                        )
                         .await?;
                 }
             }
@@ -787,7 +794,12 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                     up_m: burst_alt_m,
                 };
                 self.fc
-                    .goto_enu(target, 6.0, FlightMode::PopUpSync, PowerMode::TransitLowPower)
+                    .goto_enu(
+                        target,
+                        6.0,
+                        FlightMode::PopUpSync,
+                        PowerMode::TransitLowPower,
+                    )
                     .await?;
                 if (pos.up_m - burst_alt_m).abs() < 3.0 || self.can_reach_base() {
                     hold_ticks = hold_ticks.saturating_sub(1);

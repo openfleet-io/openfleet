@@ -178,9 +178,9 @@ impl SafetyEnergyGuard {
             1.0
         };
 
-        let required_rtb_wh =
-            (return_wh * self.energy_cfg.rtb_safety_factor + self.energy_cfg.landing_reserve_wh)
-                * temp_penalty;
+        let required_rtb_wh = (return_wh * self.energy_cfg.rtb_safety_factor
+            + self.energy_cfg.landing_reserve_wh)
+            * temp_penalty;
 
         let usable_mission_wh = (remaining_wh - required_rtb_wh).max(0.0);
         let draw_w = current_power_w.max(20.0);
@@ -234,13 +234,21 @@ mod tests {
             max_alt_m: 100.0,
         }]);
 
-        let inside = LocalEnuPosition { east_m: 100.0, north_m: 100.0, up_m: 45.0 };
+        let inside = LocalEnuPosition {
+            east_m: 100.0,
+            north_m: 100.0,
+            up_m: 45.0,
+        };
         assert_eq!(
             guard.validate_target(&inside),
             Err(SafetyViolation::InsideKeepOutZone("Helipad NFZ".into()))
         );
 
-        let above = LocalEnuPosition { east_m: 100.0, north_m: 100.0, up_m: 110.0 };
+        let above = LocalEnuPosition {
+            east_m: 100.0,
+            north_m: 100.0,
+            up_m: 110.0,
+        };
         assert!(guard.validate_target(&above).is_ok());
 
         // Inverted min/max altitude bounds are normalized safely so the NFZ still blocks!
@@ -260,8 +268,16 @@ mod tests {
     #[test]
     fn cold_weather_derating_increases_required_rtb_reserve() {
         let guard = SafetyEnergyGuard::new(Geofence3d::default(), EnergyGuardConfig::default());
-        let home = LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 };
-        let drone = LocalEnuPosition { east_m: 300.0, north_m: 0.0, up_m: 40.0 };
+        let home = LocalEnuPosition {
+            east_m: 0.0,
+            north_m: 0.0,
+            up_m: 0.0,
+        };
+        let drone = LocalEnuPosition {
+            east_m: 300.0,
+            north_m: 0.0,
+            up_m: 40.0,
+        };
         let warm = guard.evaluate_energy(&drone, &home, 0.0, 0.0, 40.0, 20.0, 200.0);
         let cold = guard.evaluate_energy(&drone, &home, 0.0, 0.0, 40.0, -10.0, 200.0);
         assert!(cold.required_rtb_wh > warm.required_rtb_wh * 1.25);

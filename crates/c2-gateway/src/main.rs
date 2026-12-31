@@ -28,7 +28,9 @@ use fleet_edge_agent::live_agent::{
     DdilSimContext, LiveEdgeAgent, SharedDdilContext, SharedTargetWorld, SimulatedTarget,
 };
 use fleet_edge_agent::recorder::McapRecorder;
-use fleet_edge_agent::safety_guard::{EnergyGuardConfig, Geofence3d, KeepOutZone, SafetyEnergyGuard};
+use fleet_edge_agent::safety_guard::{
+    EnergyGuardConfig, Geofence3d, KeepOutZone, SafetyEnergyGuard,
+};
 use fleet_mock_sim::MockDroneConfig;
 use fleet_net_chaos::{compute_mesh_topology, ChaosConfig, MeshTopology};
 use fleet_proto::command_payload::Command;
@@ -360,7 +362,11 @@ async fn post_search_mission(
     Json(req): Json<PolygonMissionRequest>,
 ) -> impl IntoResponse {
     if req.polygon.len() < 3 {
-        return (StatusCode::BAD_REQUEST, "polygon requires at least 3 points").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            "polygon requires at least 3 points",
+        )
+            .into_response();
     }
     let fleet = state.available_drones();
     if fleet.is_empty() {
@@ -440,7 +446,11 @@ async fn post_patrol_mission(
     Json(req): Json<PolygonMissionRequest>,
 ) -> impl IntoResponse {
     if req.polygon.len() < 3 {
-        return (StatusCode::BAD_REQUEST, "polygon requires at least 3 points").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            "polygon requires at least 3 points",
+        )
+            .into_response();
     }
     let fleet = state.available_drones();
     if fleet.is_empty() {
@@ -458,7 +468,8 @@ async fn post_patrol_mission(
         .collect();
 
     let mission_id = format!("patrol-{}", &Uuid::new_v4().to_string()[..6]);
-    let assignments = plan_perimeter_patrol(&mission_id, state.origin, &poly_wgs, &fleet, 40.0, 10.0);
+    let assignments =
+        plan_perimeter_patrol(&mission_id, state.origin, &poly_wgs, &fleet, 40.0, 10.0);
 
     *state.active_polygon.lock().unwrap() = Some(MissionAreaDto {
         mission_id: mission_id.clone(),
@@ -505,7 +516,11 @@ async fn post_assign_tracker(
         .iter()
         .filter(|d| !already_tracking.contains(&d.drone_id))
         .max_by(|a, b| a.usable_wh.total_cmp(&b.usable_wh))
-        .or_else(|| fleet.iter().max_by(|a, b| a.usable_wh.total_cmp(&b.usable_wh)))
+        .or_else(|| {
+            fleet
+                .iter()
+                .max_by(|a, b| a.usable_wh.total_cmp(&b.usable_wh))
+        })
         .cloned();
     let Some(chosen) = chosen else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no drones available").into_response();
@@ -672,7 +687,11 @@ async fn post_deploy_relay(State(state): State<Arc<AppState>>) -> impl IntoRespo
         .cloned();
 
     let Some(chosen) = chosen else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "no reachable drone for relay").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no reachable drone for relay",
+        )
+            .into_response();
     };
 
     let payload = CommandPayload {
@@ -880,7 +899,11 @@ async fn post_copilot_plan(
         notes.push("inject GPS jamming to verify VIO/TRN resilience".into());
     }
 
-    if lower.contains("blackout") || lower.contains("sever cell") || lower.contains("no cell") || lower.contains("offline") {
+    if lower.contains("blackout")
+        || lower.contains("sever cell")
+        || lower.contains("no cell")
+        || lower.contains("offline")
+    {
         actions.push(CopilotAction {
             label: "Activate Cellular Blackout (DDIL RF Mesh Mode)".into(),
             method: "POST".into(),
@@ -899,7 +922,11 @@ async fn post_copilot_plan(
     }
 
     if lower.contains("patrol") || lower.contains("perimeter") {
-        let poly = if lower.contains("east") { east_sector.clone() } else { full_sector.clone() };
+        let poly = if lower.contains("east") {
+            east_sector.clone()
+        } else {
+            full_sector.clone()
+        };
         preview_polygon = Some(poly.clone());
         actions.push(CopilotAction {
             label: "Launch Equidistant Perimeter Patrol (Deconflicted Altitudes)".into(),
@@ -909,9 +936,17 @@ async fn post_copilot_plan(
         });
         notes.push("dispatch closed-loop perimeter patrol".into());
     } else if lower.contains("search") || lower.contains("sweep") || lower.contains("scan") {
-        let poly = if lower.contains("east") { east_sector.clone() } else { full_sector.clone() };
+        let poly = if lower.contains("east") {
+            east_sector.clone()
+        } else {
+            full_sector.clone()
+        };
         preview_polygon = Some(poly.clone());
-        let sector_name = if lower.contains("east") { "East Sector" } else { "Operating Sector" };
+        let sector_name = if lower.contains("east") {
+            "East Sector"
+        } else {
+            "Operating Sector"
+        };
         actions.push(CopilotAction {
             label: format!("Launch Energy-Weighted Area Search ({sector_name})"),
             method: "POST".into(),
@@ -932,11 +967,12 @@ async fn post_copilot_plan(
     }
 
     if lower.contains("track") {
-        let target_id = if lower.contains("foot") || lower.contains("patrol") || lower.contains("person") {
-            "track-patrol-2"
-        } else {
-            "track-vehicle-1"
-        };
+        let target_id =
+            if lower.contains("foot") || lower.contains("patrol") || lower.contains("person") {
+                "track-patrol-2"
+            } else {
+                "track-vehicle-1"
+            };
         actions.push(CopilotAction {
             label: format!("Assign Tracker Drone to {target_id}"),
             method: "POST".into(),
@@ -952,7 +988,10 @@ async fn post_copilot_plan(
             .find(|d| lower.contains(d) || lower.contains(&d.replace('-', " ")))
             .unwrap_or("drone-4");
         actions.push(CopilotAction {
-            label: format!("Order {} into 0W Perch-and-Stare Sentinel Mode", drone.to_uppercase()),
+            label: format!(
+                "Order {} into 0W Perch-and-Stare Sentinel Mode",
+                drone.to_uppercase()
+            ),
             method: "POST".into(),
             endpoint: format!("/api/drones/{drone}/command"),
             body: serde_json::json!({ "action": "perch" }),
@@ -961,9 +1000,16 @@ async fn post_copilot_plan(
     }
 
     if lower.contains("handoff") || lower.contains("bravo") || lower.contains("hq") {
-        let target = if lower.contains("alpha") { "base-alpha" } else { "base-bravo" };
+        let target = if lower.contains("alpha") {
+            "base-alpha"
+        } else {
+            "base-bravo"
+        };
         actions.push(CopilotAction {
-            label: format!("Transfer Ed25519 Authority Lease to {}", target.to_uppercase()),
+            label: format!(
+                "Transfer Ed25519 Authority Lease to {}",
+                target.to_uppercase()
+            ),
             method: "POST".into(),
             endpoint: "/api/bases/handoff".into(),
             body: serde_json::json!({ "target_base_id": target }),
@@ -999,9 +1045,11 @@ async fn post_copilot_plan(
         actions.len(),
         notes.join(", ")
     );
-    state
-        .ddil
-        .push_event(format!("COPILOT DRAFT: \"{}\" -> {} action(s)", req.prompt.trim(), actions.len()));
+    state.ddil.push_event(format!(
+        "COPILOT DRAFT: \"{}\" -> {} action(s)",
+        req.prompt.trim(),
+        actions.len()
+    ));
 
     Json(CopilotProposal {
         summary,
@@ -1060,7 +1108,11 @@ async fn post_publish_entity(
 
     if let Some(gs) = req.geo_shape {
         if gs.polygon.len() < 3 {
-            return (StatusCode::BAD_REQUEST, "geo_shape polygon needs >= 3 points").into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                "geo_shape polygon needs >= 3 points",
+            )
+                .into_response();
         }
         let kind = match gs.kind.to_uppercase().as_str() {
             "KEEP_IN" => GeoShapeKind::KeepIn,
@@ -1231,7 +1283,9 @@ async fn delete_keep_out_zone(
             let _ = state.session.put(&topic, wire).await;
         }
     }
-    state.ddil.push_event(format!("AIRSPACE: Cleared No-Fly Zone {entity_id}"));
+    state
+        .ddil
+        .push_event(format!("AIRSPACE: Cleared No-Fly Zone {entity_id}"));
     state.broadcast_now();
     Json(serde_json::json!({ "deleted": entity_id }))
 }
@@ -1284,7 +1338,11 @@ async fn post_generic_task(
             .await
             .into_response()
         }
-        other => (StatusCode::BAD_REQUEST, format!("unsupported task kind: {other}")).into_response(),
+        other => (
+            StatusCode::BAD_REQUEST,
+            format!("unsupported task kind: {other}"),
+        )
+            .into_response(),
     }
 }
 
@@ -1328,13 +1386,13 @@ async fn get_cot_xml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<events>\n  {}\n</events>\n",
         events.join("\n  ")
     );
-    ([(axum::http::header::CONTENT_TYPE, "application/xml")], body)
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/xml")],
+        body,
+    )
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
@@ -1370,7 +1428,12 @@ async fn main() -> Result<()> {
         let signers: HashMap<String, Arc<dyn CommandSigner>> = bundle
             .base_signing_keys()?
             .into_iter()
-            .map(|(id, sk)| (id, Arc::new(Ed25519Signer::new(sk)) as Arc<dyn CommandSigner>))
+            .map(|(id, sk)| {
+                (
+                    id,
+                    Arc::new(Ed25519Signer::new(sk)) as Arc<dyn CommandSigner>,
+                )
+            })
             .collect();
         info!(
             mission = %bundle.mission_id,
@@ -1388,8 +1451,14 @@ async fn main() -> Result<()> {
         let mut vk = HashMap::new();
         vk.insert("base-alpha".to_string(), key_alpha.verifying_key());
         vk.insert("base-bravo".to_string(), key_bravo.verifying_key());
-        signers.insert("base-alpha".to_string(), Arc::new(Ed25519Signer::new(key_alpha)));
-        signers.insert("base-bravo".to_string(), Arc::new(Ed25519Signer::new(key_bravo)));
+        signers.insert(
+            "base-alpha".to_string(),
+            Arc::new(Ed25519Signer::new(key_alpha)),
+        );
+        signers.insert(
+            "base-bravo".to_string(),
+            Arc::new(Ed25519Signer::new(key_bravo)),
+        );
         (signers, vk, generate_payload_cipher(suite))
     };
 
@@ -1399,12 +1468,18 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("zenoh router mode error: {e}"))?;
     }
     if !args.zenoh_listen.is_empty() {
-        zcfg.insert_json5("listen/endpoints", &serde_json::to_string(&args.zenoh_listen)?)
-            .map_err(|e| anyhow::anyhow!("zenoh listen config error: {e}"))?;
+        zcfg.insert_json5(
+            "listen/endpoints",
+            &serde_json::to_string(&args.zenoh_listen)?,
+        )
+        .map_err(|e| anyhow::anyhow!("zenoh listen config error: {e}"))?;
     }
     if !args.zenoh_connect.is_empty() {
-        zcfg.insert_json5("connect/endpoints", &serde_json::to_string(&args.zenoh_connect)?)
-            .map_err(|e| anyhow::anyhow!("zenoh connect config error: {e}"))?;
+        zcfg.insert_json5(
+            "connect/endpoints",
+            &serde_json::to_string(&args.zenoh_connect)?,
+        )
+        .map_err(|e| anyhow::anyhow!("zenoh connect config error: {e}"))?;
     }
     let session = zenoh::open(zcfg)
         .await
@@ -1430,12 +1505,32 @@ async fn main() -> Result<()> {
         SimulatedTarget {
             id: "track-vehicle-1".into(),
             classification: "Pickup Truck (EO/IR)".into(),
-            pos_enu: LocalEnuPosition { east_m: 140.0, north_m: 160.0, up_m: 0.0 },
+            pos_enu: LocalEnuPosition {
+                east_m: 140.0,
+                north_m: 160.0,
+                up_m: 0.0,
+            },
             waypoints: vec![
-                LocalEnuPosition { east_m: 140.0, north_m: 160.0, up_m: 0.0 },
-                LocalEnuPosition { east_m: 280.0, north_m: 190.0, up_m: 0.0 },
-                LocalEnuPosition { east_m: 260.0, north_m: 290.0, up_m: 0.0 },
-                LocalEnuPosition { east_m: 120.0, north_m: 250.0, up_m: 0.0 },
+                LocalEnuPosition {
+                    east_m: 140.0,
+                    north_m: 160.0,
+                    up_m: 0.0,
+                },
+                LocalEnuPosition {
+                    east_m: 280.0,
+                    north_m: 190.0,
+                    up_m: 0.0,
+                },
+                LocalEnuPosition {
+                    east_m: 260.0,
+                    north_m: 290.0,
+                    up_m: 0.0,
+                },
+                LocalEnuPosition {
+                    east_m: 120.0,
+                    north_m: 250.0,
+                    up_m: 0.0,
+                },
             ],
             wp_idx: 1,
             speed_mps: 5.5,
@@ -1444,11 +1539,27 @@ async fn main() -> Result<()> {
         SimulatedTarget {
             id: "track-patrol-2".into(),
             classification: "Foot Patrol (Thermal)".into(),
-            pos_enu: LocalEnuPosition { east_m: -90.0, north_m: 170.0, up_m: 0.0 },
+            pos_enu: LocalEnuPosition {
+                east_m: -90.0,
+                north_m: 170.0,
+                up_m: 0.0,
+            },
             waypoints: vec![
-                LocalEnuPosition { east_m: -90.0, north_m: 170.0, up_m: 0.0 },
-                LocalEnuPosition { east_m: 40.0, north_m: 210.0, up_m: 0.0 },
-                LocalEnuPosition { east_m: -40.0, north_m: 295.0, up_m: 0.0 },
+                LocalEnuPosition {
+                    east_m: -90.0,
+                    north_m: 170.0,
+                    up_m: 0.0,
+                },
+                LocalEnuPosition {
+                    east_m: 40.0,
+                    north_m: 210.0,
+                    up_m: 0.0,
+                },
+                LocalEnuPosition {
+                    east_m: -40.0,
+                    north_m: 295.0,
+                    up_m: 0.0,
+                },
             ],
             wp_idx: 1,
             speed_mps: 2.2,
@@ -1471,7 +1582,9 @@ async fn main() -> Result<()> {
     });
 
     // Background MCAP recorder + AEAD-authenticated Zenoh Entity subscriber with Revocation + Track Fusion!
-    let mcap_recorder = Arc::new(Mutex::new(McapRecorder::create("logs/c2_live_session.mcap")?));
+    let mcap_recorder = Arc::new(Mutex::new(McapRecorder::create(
+        "logs/c2_live_session.mcap",
+    )?));
     {
         let sub_session = session.clone();
         let sub_store = Arc::clone(&store);
@@ -1522,7 +1635,11 @@ async fn main() -> Result<()> {
     {
         let topo_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let base_enu = LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 };
+            let base_enu = LocalEnuPosition {
+                east_m: 0.0,
+                north_m: 0.0,
+                up_m: 0.0,
+            };
             let mut interval = tokio::time::interval(Duration::from_millis(200));
             let mut tick_count = 0u64;
             loop {
@@ -1565,10 +1682,46 @@ async fn main() -> Result<()> {
         });
 
         let home_pads = [
-            ("drone-1", LocalEnuPosition { east_m: -20.0, north_m: 0.0, up_m: 0.0 }, 35.0, 96.0),
-            ("drone-2", LocalEnuPosition { east_m: 0.0, north_m: 0.0, up_m: 0.0 }, 45.0, 88.0),
-            ("drone-3", LocalEnuPosition { east_m: 20.0, north_m: 0.0, up_m: 0.0 }, 55.0, 82.0),
-            ("drone-4", LocalEnuPosition { east_m: 40.0, north_m: 0.0, up_m: 0.0 }, 65.0, 94.0),
+            (
+                "drone-1",
+                LocalEnuPosition {
+                    east_m: -20.0,
+                    north_m: 0.0,
+                    up_m: 0.0,
+                },
+                35.0,
+                96.0,
+            ),
+            (
+                "drone-2",
+                LocalEnuPosition {
+                    east_m: 0.0,
+                    north_m: 0.0,
+                    up_m: 0.0,
+                },
+                45.0,
+                88.0,
+            ),
+            (
+                "drone-3",
+                LocalEnuPosition {
+                    east_m: 20.0,
+                    north_m: 0.0,
+                    up_m: 0.0,
+                },
+                55.0,
+                82.0,
+            ),
+            (
+                "drone-4",
+                LocalEnuPosition {
+                    east_m: 40.0,
+                    north_m: 0.0,
+                    up_m: 0.0,
+                },
+                65.0,
+                94.0,
+            ),
         ];
 
         for (id, home, alt, batt) in home_pads {
@@ -1610,7 +1763,10 @@ async fn main() -> Result<()> {
         .route("/api/chaos/cellular", post(post_chaos_cellular))
         .route("/api/chaos/gps-jamming", post(post_chaos_gps_jamming))
         .route("/api/chaos/kill/{drone_id}", post(post_chaos_kill))
-        .route("/api/security/revoke/{drone_id}", post(post_security_revoke))
+        .route(
+            "/api/security/revoke/{drone_id}",
+            post(post_security_revoke),
+        )
         .route("/api/fleet/deploy-relay", post(post_deploy_relay))
         .route("/api/bases/handoff", post(post_lease_handoff))
         .route("/api/demo/reset", post(post_demo_reset))
