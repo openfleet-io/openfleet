@@ -67,6 +67,7 @@ export default function App() {
   const [draftPolygon, setDraftPolygon] = useState<[number, number][]>([]);
   const [selectedDroneId, setSelectedDroneId] = useState<string | null>(null);
   const [cotXml, setCotXml] = useState<string | null>(null);
+  const [previewThumb, setPreviewThumb] = useState<{ id: string; label: string; src: string } | null>(null);
   const [copilotInput, setCopilotInput] = useState('');
   const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -792,38 +793,68 @@ export default function App() {
               No targets detected yet. Launch a Search Sector to sweep with onboard sensors.
             </div>
           ) : (
-            tracks.map((t) => (
-              <div key={t.id} className="card card-track">
-                <div className="card-row">
-                  <strong className="track-title">
-                    <Crosshair size={13} /> {t.track?.classification}
-                  </strong>
-                  <span className="conf-badge">
-                    {Math.round((t.track?.confidence ?? 0) * 100)}%
-                  </span>
+            tracks.map((t) => {
+              const thumbVer = snapshot?.thumbnails?.[t.id];
+              const thumbUrl = thumbVer
+                ? `/api/entities/${encodeURIComponent(t.id)}/thumbnail?v=${thumbVer}`
+                : null;
+              return (
+                <div key={t.id} className="card card-track">
+                  <div className="track-card-body">
+                    {thumbUrl && (
+                      <button
+                        type="button"
+                        className="track-thumb-btn"
+                        title="Expand compact RF edge-vision snapshot"
+                        onClick={() =>
+                          setPreviewThumb({
+                            id: t.id,
+                            label: `${t.track?.classification ?? 'Target'} (${Math.round((t.track?.confidence ?? 0) * 100)}%)`,
+                            src: thumbUrl,
+                          })
+                        }
+                      >
+                        <img
+                          className="track-thumb-img"
+                          src={thumbUrl}
+                          alt={t.track?.classification ?? t.id}
+                        />
+                      </button>
+                    )}
+                    <div className="track-card-info">
+                      <div className="card-row">
+                        <strong className="track-title">
+                          <Crosshair size={13} /> {t.track?.classification}
+                        </strong>
+                        <span className="conf-badge">
+                          {Math.round((t.track?.confidence ?? 0) * 100)}%
+                        </span>
+                      </div>
+                      <div className="track-meta mono">
+                        {t.id} · ±{(t.pose?.position_std_m ?? 1.8).toFixed(1)}m
+                        {t.provenance?.contributing_ids?.length
+                          ? ` · ${t.provenance.contributing_ids.join('+')}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="card-footer">
+                    <span className="muted">
+                      {t.track?.assigned_drone_id
+                        ? `TRACKED BY ${t.track.assigned_drone_id.toUpperCase()}`
+                        : 'UNASSIGNED'}
+                    </span>
+                    <button
+                      className={`btn ${t.track?.assigned_drone_id ? 'btn-tracking-active' : 'btn-track'}`}
+                      onClick={() => assignTracker(t.id)}
+                    >
+                      <Crosshair size={12} />{' '}
+                      {t.track?.assigned_drone_id ? 'Reassign' : 'Assign Tracker'}
+                    </button>
+                  </div>
                 </div>
-                <div className="track-meta mono">
-                  {t.id} · ±{(t.pose?.position_std_m ?? 1.8).toFixed(1)}m
-                  {t.provenance?.contributing_ids?.length
-                    ? ` · ${t.provenance.contributing_ids.join('+')}`
-                    : ''}
-                </div>
-                <div className="card-footer">
-                  <span className="muted">
-                    {t.track?.assigned_drone_id
-                      ? `TRACKED BY ${t.track.assigned_drone_id.toUpperCase()}`
-                      : 'UNASSIGNED'}
-                  </span>
-                  <button
-                    className={`btn ${t.track?.assigned_drone_id ? 'btn-tracking-active' : 'btn-track'}`}
-                    onClick={() => assignTracker(t.id)}
-                  >
-                    <Crosshair size={12} />{' '}
-                    {t.track?.assigned_drone_id ? 'Reassign' : 'Assign Tracker'}
-                  </button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -839,6 +870,23 @@ export default function App() {
           ))}
         </div>
       </aside>
+
+      {previewThumb && (
+        <div className="modal-backdrop" onClick={() => setPreviewThumb(null)}>
+          <div className="modal-card modal-thumb" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <span>EDGE VISION SNAPSHOT · {previewThumb.label}</span>
+              <button className="btn btn-compact" onClick={() => setPreviewThumb(null)}>
+                Close
+              </button>
+            </div>
+            <img className="thumb-modal-img" src={previewThumb.src} alt={previewThumb.label} />
+            <div className="track-meta mono" style={{ marginTop: 8 }}>
+              Entity: {previewThumb.id} · Compact RF JPEG crop via OpenFleet Vision Sidecar
+            </div>
+          </div>
+        </div>
+      )}
 
       {cotXml && (
         <div className="modal-backdrop" onClick={() => setCotXml(null)}>

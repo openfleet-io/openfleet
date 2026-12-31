@@ -179,6 +179,7 @@ export interface StateSnapshot {
   topology?: MeshTopology;
   events?: string[];
   security?: SecurityStatusDto;
+  thumbnails?: Record<string, number>;
 }
 
 export const FLIGHT_MODE_LABELS: Record<number, string> = {

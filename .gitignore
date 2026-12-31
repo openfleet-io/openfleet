@@ -14,7 +14,7 @@ __pycache__/
 .venv/
 venv/
 
-# Flight logs, mission keys & local offline maps
+# Flight logs, mission keys, ML model weights & local offline maps
 logs/
 *.mcap
 *.pmtiles
@@ -22,6 +22,10 @@ logs/
 *.sqlite*
 *mission_keys*.json
 *sitl_keys*.json
+*.onnx
+*.pt
+perception/models/
+perception/samples/
 *.key
 *.pem
 .env

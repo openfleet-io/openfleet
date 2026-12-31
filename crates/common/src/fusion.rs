@@ -48,10 +48,16 @@ pub fn fuse_track_observation(
         nav_source: p_b.nav_source,
     });
 
-    // Preserve active tracker assignment and boost confidence on multi-view corroboration.
+    // Preserve active tracker assignment, compact thumbnail, and boost confidence on corroboration.
     if let (Some(tr_old), Some(tr_new)) = (&existing.track, merged.track.as_mut()) {
         if tr_new.assigned_drone_id.is_empty() && !tr_old.assigned_drone_id.is_empty() {
             tr_new.assigned_drone_id = tr_old.assigned_drone_id.clone();
+        }
+        if tr_new.thumbnail_jpeg.is_empty() && !tr_old.thumbnail_jpeg.is_empty() {
+            tr_new.thumbnail_jpeg = tr_old.thumbnail_jpeg.clone();
+        }
+        if tr_new.reid_embedding.is_empty() && !tr_old.reid_embedding.is_empty() {
+            tr_new.reid_embedding = tr_old.reid_embedding.clone();
         }
         if existing.origin_node_id != incoming.origin_node_id {
             tr_new.confidence = (tr_old.confidence.max(tr_new.confidence) + 0.04).min(0.99);

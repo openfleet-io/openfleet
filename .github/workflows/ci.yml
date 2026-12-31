@@ -29,12 +29,14 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --workspace
-      - name: Python SDK Ruff lint check
+      - name: Python SDK & Perception Ruff lint check
         uses: astral-sh/ruff-action@v3
         with:
-          args: check sdk/python
-      - name: Run Python SDK unit tests
-        run: python3 -m unittest discover -s sdk/python -v
+          args: check sdk/python perception
+      - name: Run Python SDK & Perception unit tests
+        run: |
+          python3 -m unittest discover -s sdk/python -v
+          python3 -m unittest discover -s perception -v
       - name: Build release binaries
         run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen
 

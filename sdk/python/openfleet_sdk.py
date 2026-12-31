@@ -157,19 +157,30 @@ class OpenFleetClient:
         lon_deg: float,
         lat_deg: float,
         source_sensor: str = "ground-thermal-tower",
+        entity_id: str | None = None,
+        position_std_m: float | None = None,
+        heading_deg: float | None = None,
+        thumbnail_jpeg_b64: str | None = None,
     ) -> dict[str, Any]:
-        return self._post(
-            "/api/entities/publish",
-            {
-                "source_sensor": source_sensor,
-                "track": {
-                    "classification": classification,
-                    "confidence": confidence,
-                    "lon_deg": lon_deg,
-                    "lat_deg": lat_deg,
-                },
-            },
-        )
+        track_body: dict[str, Any] = {
+            "classification": classification,
+            "confidence": confidence,
+            "lon_deg": lon_deg,
+            "lat_deg": lat_deg,
+        }
+        if position_std_m is not None:
+            track_body["position_std_m"] = position_std_m
+        if heading_deg is not None:
+            track_body["heading_deg"] = heading_deg
+        if thumbnail_jpeg_b64 is not None:
+            track_body["thumbnail_jpeg_b64"] = thumbnail_jpeg_b64
+        payload: dict[str, Any] = {
+            "source_sensor": source_sensor,
+            "track": track_body,
+        }
+        if entity_id is not None:
+            payload["id"] = entity_id
+        return self._post("/api/entities/publish", payload)
 
     def dispatch_task(self, kind: str, **kwargs: Any) -> dict[str, Any]:
         body: dict[str, Any] = {"kind": kind}

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -125,6 +125,7 @@ struct StateSnapshot {
     topology: MeshTopology,
     events: Vec<String>,
     security: SecurityStatusDto,
+    thumbnails: HashMap<String, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +206,12 @@ struct PublishExternalTrack {
     pub confidence: f32,
     pub lon_deg: f64,
     pub lat_deg: f64,
+    #[serde(default)]
+    pub position_std_m: Option<f64>,
+    #[serde(default)]
+    pub heading_deg: Option<f64>,
+    #[serde(default)]
+    pub thumbnail_jpeg_b64: Option<String>,
 }
 
 /// Declarative Lattice-style generic Task submission payload.
@@ -299,7 +306,22 @@ impl AppState {
 
     fn snapshot(&self) -> StateSnapshot {
         let store = self.store.lock().unwrap();
-        let mut entities: Vec<Entity> = store.all().into_iter().cloned().collect();
+        let mut thumbnails = HashMap::new();
+        let mut entities: Vec<Entity> = store
+            .all()
+            .into_iter()
+            .map(|e| {
+                let mut cloned = e.clone();
+                if let Some(tr) = cloned.track.as_mut() {
+                    if !tr.thumbnail_jpeg.is_empty() {
+                        thumbnails.insert(cloned.id.clone(), cloned.updated_hlc_ms);
+                        // Keep 5 Hz WS/JSON snapshots compact; UI fetches raw JPEG via /thumbnail.
+                        tr.thumbnail_jpeg.clear();
+                    }
+                }
+                cloned
+            })
+            .collect();
         entities.sort_by(|a, b| a.id.cmp(&b.id));
         let mut revoked: Vec<String> = self
             .ddil
@@ -332,6 +354,7 @@ impl AppState {
                 replay_guard: true,
                 revoked_drones: revoked,
             },
+            thumbnails,
         }
     }
 
@@ -1059,6 +1082,58 @@ async fn post_copilot_plan(
     })
 }
 
+/// Decodes standard RFC 4648 base64 without adding external crate dependencies.
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => anyhow::bail!("invalid base64 byte"),
+        };
+        acc = (acc << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(buf)
+}
+
+async fn get_entity_thumbnail(
+    State(state): State<Arc<AppState>>,
+    Path(entity_id): Path<String>,
+) -> impl IntoResponse {
+    let bytes = {
+        let store = state.store.lock().unwrap();
+        store
+            .get(&entity_id)
+            .and_then(|e| e.track.as_ref())
+            .filter(|t| !t.thumbnail_jpeg.is_empty())
+            .map(|t| t.thumbnail_jpeg.clone())
+    };
+    match bytes {
+        Some(jpeg) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            jpeg,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn get_entities_filtered(
     State(state): State<Arc<AppState>>,
     Query(q): Query<EntityQuery>,
@@ -1190,6 +1265,24 @@ async fn post_publish_entity(
     }
 
     if let Some(tr) = req.track {
+        const MAX_THUMBNAIL_BYTES: usize = 65_536;
+        let thumbnail_jpeg = match tr.thumbnail_jpeg_b64.as_deref() {
+            Some(b64) if !b64.is_empty() => match decode_base64(b64) {
+                Ok(raw) if raw.len() <= MAX_THUMBNAIL_BYTES => raw,
+                Ok(_) => {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "thumbnail_jpeg exceeds 64 KB RF mesh budget",
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, "invalid base64 thumbnail_jpeg_b64")
+                        .into_response();
+                }
+            },
+            _ => Vec::new(),
+        };
         let wgs = Wgs84Position {
             lat_deg: tr.lat_deg,
             lon_deg: tr.lon_deg,
@@ -1200,8 +1293,8 @@ async fn post_publish_entity(
         entity.pose = Some(Pose {
             global: Some(wgs),
             local_enu: Some(enu),
-            heading_deg: 0.0,
-            position_std_m: 2.5,
+            heading_deg: tr.heading_deg.unwrap_or(0.0),
+            position_std_m: tr.position_std_m.unwrap_or(2.5).clamp(0.3, 50.0),
             nav_source: NavSource::GpsStd as i32,
         });
         entity.track = Some(Track {
@@ -1209,13 +1302,14 @@ async fn post_publish_entity(
             confidence: tr.confidence,
             assigned_drone_id: String::new(),
             reid_embedding: Vec::new(),
-            thumbnail_jpeg: Vec::new(),
+            thumbnail_jpeg,
         });
         // Also mirror into target world so clicking "Assign Tracker" can orbit 3rd-party tracks!
-        if let Ok(mut world) = state.targets.write() {
+        let is_new_track = if let Ok(mut world) = state.targets.write() {
             if let Some(existing) = world.iter_mut().find(|t| t.id == id) {
                 existing.pos_enu = enu;
                 existing.classification = tr.classification.clone();
+                false
             } else {
                 world.push(SimulatedTarget {
                     id: id.clone(),
@@ -1226,14 +1320,19 @@ async fn post_publish_entity(
                     speed_mps: 0.0,
                     assigned_drone_id: None,
                 });
+                true
             }
+        } else {
+            true
+        };
+        if is_new_track {
+            state.ddil.push_event(format!(
+                "VISION/SENSOR TRACK: {} ({:.0}%) published by {}",
+                tr.classification,
+                tr.confidence * 100.0,
+                source
+            ));
         }
-        state.ddil.push_event(format!(
-            "EXTERNAL SENSOR TRACK: {} ({:.0}%) published by {}",
-            tr.classification,
-            tr.confidence * 100.0,
-            source
-        ));
     }
 
     // Publish into AEAD-encrypted Zenoh mesh AND update local CRDT EntityStore immediately.
@@ -1754,6 +1853,10 @@ async fn main() -> Result<()> {
         .route("/api/state", get(get_state))
         .route("/api/entities", get(get_entities_filtered))
         .route("/api/entities/publish", post(post_publish_entity))
+        .route(
+            "/api/entities/{entity_id}/thumbnail",
+            get(get_entity_thumbnail),
+        )
         .route("/api/entities/{entity_id}", delete(delete_keep_out_zone))
         .route("/api/tasks", post(post_generic_task))
         .route("/api/missions/search", post(post_search_mission))
@@ -1798,5 +1901,15 @@ mod tests {
         assert_eq!(unix_secs_to_iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(unix_secs_to_iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(unix_secs_to_iso8601(1_709_251_199), "2024-02-29T23:59:59Z");
+    }
+
+    #[test]
+    fn decode_base64_roundtrips_jpeg_header_and_rejects_invalid() {
+        assert_eq!(
+            decode_base64("/9j/4AAQ").unwrap(),
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]
+        );
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert!(decode_base64("!!!invalid!!!").is_err());
     }
 }
