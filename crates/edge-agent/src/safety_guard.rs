@@ -1,5 +1,5 @@
 use fleet_common::geo::enu_horizontal_distance_m;
-use fleet_common::planner::point_in_polygon_2d;
+use fleet_common::planner::{point_in_polygon_2d, route_around_keep_out_zones};
 use fleet_proto::LocalEnuPosition;
 use thiserror::Error;
 
@@ -143,6 +143,34 @@ impl SafetyEnergyGuard {
             return Err(SafetyViolation::InsideKeepOutZone(label.to_string()));
         }
         Ok(())
+    }
+
+    /// Validates `goal` and computes a safe visibility-graph detour around any altitude-overlapping
+    /// Keep-Out No-Fly Zones intersecting the straight-line path `start -> goal`.
+    pub fn plan_safe_path(
+        &self,
+        start: &LocalEnuPosition,
+        goal: &LocalEnuPosition,
+    ) -> Result<Vec<LocalEnuPosition>, SafetyViolation> {
+        self.validate_target(goal)?;
+        let min_leg_alt = start.up_m.min(goal.up_m);
+        let max_leg_alt = start.up_m.max(goal.up_m);
+        let blocking_zones: Vec<Vec<(f64, f64)>> = self
+            .keep_out_zones
+            .iter()
+            .filter(|z| {
+                let lo = z.min_alt_m.min(z.max_alt_m);
+                let hi = z.min_alt_m.max(z.max_alt_m);
+                max_leg_alt >= lo && min_leg_alt <= hi
+            })
+            .map(|z| z.polygon_enu.clone())
+            .collect();
+
+        let route = route_around_keep_out_zones(*start, *goal, &blocking_zones, 12.0);
+        for wp in &route {
+            self.validate_target(wp)?;
+        }
+        Ok(route)
     }
 
     /// Computes physics-based wind- and temperature-aware return-to-base energy budget.

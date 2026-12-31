@@ -8,6 +8,7 @@ members = [
     "crates/edge-agent",
     "crates/c2-gateway",
     "extensions/cot-bridge",
+    "extensions/misb-klv",
 ]
 
 [workspace.package]
@@ -47,3 +48,4 @@ fleet-mock-sim = { path = "crates/mock-sim" }
 fleet-net-chaos = { path = "crates/net-chaos" }
 fleet-edge-agent = { path = "crates/edge-agent" }
 fleet-cot-bridge = { path = "extensions/cot-bridge" }
+fleet-misb-klv = { path = "extensions/misb-klv" }

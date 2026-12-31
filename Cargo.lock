@@ -987,9 +987,11 @@ dependencies = [
  "fleet-common",
  "fleet-cot-bridge",
  "fleet-edge-agent",
+ "fleet-misb-klv",
  "fleet-mock-sim",
  "fleet-net-chaos",
  "fleet-proto",
+ "hex",
  "prost",
  "rand 0.8.8",
  "serde",
@@ -1047,6 +1049,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zenoh",
+]
+
+[[package]]
+name = "fleet-misb-klv"
+version = "0.1.0"
+dependencies = [
+ "fleet-proto",
 ]
 
 [[package]]

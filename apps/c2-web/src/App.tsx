@@ -67,6 +67,7 @@ export default function App() {
   const [draftPolygon, setDraftPolygon] = useState<[number, number][]>([]);
   const [selectedDroneId, setSelectedDroneId] = useState<string | null>(null);
   const [cotXml, setCotXml] = useState<string | null>(null);
+  const [klvJson, setKlvJson] = useState<string | null>(null);
   const [previewThumb, setPreviewThumb] = useState<{ id: string; label: string; src: string } | null>(null);
   const [copilotInput, setCopilotInput] = useState('');
   const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
@@ -348,6 +349,20 @@ export default function App() {
     if (res.ok) {
       setCotXml(await res.text());
     }
+  };
+
+  const openKlvPreview = async () => {
+    const targetId = selectedDroneId ?? drones[0]?.id ?? 'drone-1';
+    const res = await safeFetch(`/api/interop/klv/${encodeURIComponent(targetId)}`);
+    if (!res) return;
+    const data = await res.json();
+    setKlvJson(JSON.stringify(data, null, 2));
+  };
+
+  const triggerAdsbIntruder = async () => {
+    const res = await safeFetch('/api/chaos/adsb-intruder', { method: 'POST' });
+    if (!res) return;
+    notify('Manned helicopter MEDEVAC-1 inbound at 55m (FAA Part 108 DAA yielding active)');
   };
 
   const draftCopilotMission = async (promptText?: string) => {
@@ -709,8 +724,25 @@ export default function App() {
             >
               <ShieldAlert size={13} /> Draw No-Fly Zone
             </button>
+            <button
+              className="btn btn-secondary"
+              onClick={triggerAdsbIntruder}
+              title="Spawn moving manned helicopter (MEDEVAC-1) to trigger automated FAA Part 108 DAA yielding"
+            >
+              <Plane size={13} /> Manned Heli (DAA)
+            </button>
+          </div>
+
+          <div className="draw-row">
             <button className="btn btn-secondary" onClick={openCotPreview}>
               <FileCode2 size={13} /> ATAK CoT
+            </button>
+            <button
+              className="btn btn-secondary"
+              onClick={openKlvPreview}
+              title="Inspect live binary MISB ST 0601.19 KLV telemetry packet (STANAG 4609)"
+            >
+              <FileCode2 size={13} /> MISB 0601 KLV
             </button>
           </div>
 
@@ -898,6 +930,20 @@ export default function App() {
               </button>
             </div>
             <pre className="cot-pre mono">{cotXml}</pre>
+          </div>
+        </div>
+      )}
+
+      {klvJson && (
+        <div className="modal-backdrop" onClick={() => setKlvJson(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <span>MISB ST 0601.19 UAS DATALINK KLV (STANAG 4609)</span>
+              <button className="btn btn-compact" onClick={() => setKlvJson(null)}>
+                Close
+              </button>
+            </div>
+            <pre className="cot-pre mono">{klvJson}</pre>
           </div>
         </div>
       )}

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use prost::Message;
 use tracing::{info, warn};
 use zenoh::qos::CongestionControl;
 
+use crate::daa::{evaluate_daa_conflict, AirTrafficContact, DaaConfig};
 use crate::flight_controller::FlightController;
 use crate::nav_supervisor::{NavSupervisor, NavTransition};
 use crate::safety_guard::{KeepOutZone, SafetyEnergyGuard};
@@ -74,6 +75,8 @@ pub struct DdilSimContext {
     pub cipher: Arc<dyn PayloadCipher>,
     pub revoked_drones: RwLock<HashSet<String>>,
     pub keep_out_zones: RwLock<Vec<KeepOutZone>>,
+    /// Live cooperative crewed aircraft contacts (ADS-B In) monitored by `DaaSupervisor`.
+    pub air_traffic: RwLock<Vec<AirTrafficContact>>,
 }
 
 impl Default for DdilSimContext {
@@ -90,6 +93,7 @@ impl Default for DdilSimContext {
             cipher: generate_payload_cipher(CipherSuite::ChaCha20Poly1305),
             revoked_drones: RwLock::new(HashSet::new()),
             keep_out_zones: RwLock::new(Vec::new()),
+            air_traffic: RwLock::new(Vec::new()),
         }
     }
 }
@@ -176,6 +180,11 @@ enum ActiveBehavior {
         burst_alt_m: f64,
         hold_ticks: u32,
     },
+    DaaYield {
+        resume: Box<ActiveBehavior>,
+        intruder_callsign: String,
+        clear_ticks: u32,
+    },
     Hold,
     Rtb,
     Land,
@@ -205,6 +214,11 @@ pub struct LiveEdgeAgent<F: FlightController> {
     buffered_p0_tracks: Vec<Entity>,
     was_connected_to_base: bool,
     popup_cooldown_ticks: u32,
+    detour_queue: VecDeque<LocalEnuPosition>,
+    detour_speed_mps: f64,
+    detour_mode: FlightMode,
+    detour_power: PowerMode,
+    daa_cfg: DaaConfig,
 }
 
 impl<F: FlightController> LiveEdgeAgent<F> {
@@ -239,6 +253,11 @@ impl<F: FlightController> LiveEdgeAgent<F> {
             buffered_p0_tracks: Vec::new(),
             was_connected_to_base: true,
             popup_cooldown_ticks: 0,
+            detour_queue: VecDeque::new(),
+            detour_speed_mps: 11.0,
+            detour_mode: FlightMode::EnRoute,
+            detour_power: PowerMode::TransitLowPower,
+            daa_cfg: DaaConfig::default(),
         }
     }
 
@@ -541,29 +560,68 @@ impl<F: FlightController> LiveEdgeAgent<F> {
             } else {
                 FlightMode::Search
             };
-            self.fc
-                .goto_enu(enu, 11.0, mode, PowerMode::SearchAdaptive)
+            self.command_safe_goto(enu, 11.0, mode, PowerMode::SearchAdaptive)
                 .await?;
             return Ok(());
         }
+    }
+
+    /// Routes `pos -> goal` around any intersecting Keep-Out No-Fly Zones via visibility-graph detours.
+    async fn command_safe_goto(
+        &mut self,
+        goal: LocalEnuPosition,
+        speed_mps: f64,
+        mode: FlightMode,
+        power_mode: PowerMode,
+    ) -> Result<()> {
+        let start = self.fc.pos_enu();
+        self.detour_queue.clear();
+        self.detour_speed_mps = speed_mps;
+        self.detour_mode = mode;
+        self.detour_power = power_mode;
+
+        let route = match self.guard.plan_safe_path(&start, &goal) {
+            Ok(r) if !r.is_empty() => r,
+            _ => vec![goal],
+        };
+        if route.len() > 1 {
+            let detours = route.len() - 1;
+            info!(
+                drone = %self.drone_id,
+                detours,
+                "SafetyGuard computed visibility-graph detour around Keep-Out NFZ"
+            );
+            self.ddil.push_event(format!(
+                "NFZ DETOUR ({}): Routing around Keep-Out zone via {} detour waypoint(s)",
+                self.drone_id.to_uppercase(),
+                detours
+            ));
+        }
+        let mut iter = route.into_iter();
+        if let Some(first) = iter.next() {
+            for wp in iter {
+                self.detour_queue.push_back(wp);
+            }
+            self.fc.goto_enu(first, speed_mps, mode, power_mode).await?;
+        }
+        Ok(())
     }
 
     async fn trigger_rtb(&mut self, reason: &str) -> Result<()> {
         let home = self.fc.home_enu();
         let alt = self.fc.pos_enu().up_m.max(self.default_alt_m);
         info!(drone = %self.drone_id, reason, "Transitioning to RTB");
-        self.fc
-            .goto_enu(
-                LocalEnuPosition {
-                    east_m: home.east_m,
-                    north_m: home.north_m,
-                    up_m: alt,
-                },
-                10.0,
-                FlightMode::Rtb,
-                PowerMode::TransitLowPower,
-            )
-            .await?;
+        self.command_safe_goto(
+            LocalEnuPosition {
+                east_m: home.east_m,
+                north_m: home.north_m,
+                up_m: alt,
+            },
+            10.0,
+            FlightMode::Rtb,
+            PowerMode::TransitLowPower,
+        )
+        .await?;
         self.behavior = ActiveBehavior::Rtb;
         Ok(())
     }
@@ -684,6 +742,80 @@ impl<F: FlightController> LiveEdgeAgent<F> {
             map.insert(self.drone_id.clone(), eval.usable_mission_wh);
         }
 
+        // Enforce cooperative ADS-B Detect-and-Avoid (FAA Part 108 right-of-way yielding).
+        let can_daa_yield = pos.up_m >= 5.0
+            && !matches!(
+                self.behavior,
+                ActiveBehavior::DaaYield { .. }
+                    | ActiveBehavior::Land
+                    | ActiveBehavior::PerchAndStare
+                    | ActiveBehavior::Idle
+            );
+        if can_daa_yield {
+            let contacts = self
+                .ddil
+                .air_traffic
+                .read()
+                .map(|c| c.clone())
+                .unwrap_or_default();
+            let own_vel = (
+                pre.kinematics.vx_east_mps,
+                pre.kinematics.vy_north_mps,
+                pre.kinematics.vz_up_mps,
+            );
+            if let Some(adv) = evaluate_daa_conflict(&pos, own_vel, &contacts, &self.daa_cfg) {
+                warn!(
+                    drone = %self.drone_id,
+                    intruder = %adv.intruder_callsign,
+                    cpa_h_m = adv.cpa_horizontal_m,
+                    "DAA Supervisor: yielding right-of-way to manned aircraft"
+                );
+                self.ddil.push_event(format!(
+                    "DAA YIELD ({}): Yielding right-of-way to manned {} (CPA {:.0}m)",
+                    self.drone_id.to_uppercase(),
+                    adv.intruder_callsign,
+                    adv.cpa_horizontal_m
+                ));
+                let resume = Box::new(self.behavior.clone());
+                self.detour_queue.clear();
+                self.behavior = ActiveBehavior::DaaYield {
+                    resume,
+                    intruder_callsign: adv.intruder_callsign,
+                    clear_ticks: 0,
+                };
+                if self.guard.validate_target(&adv.yield_target_enu).is_ok() {
+                    self.fc
+                        .goto_enu(
+                            adv.yield_target_enu,
+                            13.0,
+                            FlightMode::Emergency,
+                            PowerMode::TransitLowPower,
+                        )
+                        .await?;
+                }
+            }
+        }
+
+        // Advance active NFZ detour leg before evaluating mission waypoint completion.
+        let mut advancing_detour = false;
+        if !self.detour_queue.is_empty()
+            && !matches!(self.behavior, ActiveBehavior::DaaYield { .. })
+        {
+            advancing_detour = true;
+            if self.fc.has_reached_target(4.0) {
+                if let Some(next_wp) = self.detour_queue.pop_front() {
+                    self.fc
+                        .goto_enu(
+                            next_wp,
+                            self.detour_speed_mps,
+                            self.detour_mode,
+                            self.detour_power,
+                        )
+                        .await?;
+                }
+            }
+        }
+
         // Enforce wind-aware RTB automatically.
         let can_auto_rtb = !matches!(
             self.behavior,
@@ -691,6 +823,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                 | ActiveBehavior::Rtb
                 | ActiveBehavior::Land
                 | ActiveBehavior::PerchAndStare
+                | ActiveBehavior::DaaYield { .. }
         );
         if eval.must_rtb && can_auto_rtb {
             warn!(drone = %self.drone_id, "EnergyGuard triggered automatic wind-aware RTB");
@@ -699,6 +832,67 @@ impl<F: FlightController> LiveEdgeAgent<F> {
 
         // Advance active behavior state machine.
         match self.behavior.clone() {
+            ActiveBehavior::DaaYield {
+                resume,
+                intruder_callsign,
+                mut clear_ticks,
+            } => {
+                let contacts = self
+                    .ddil
+                    .air_traffic
+                    .read()
+                    .map(|c| c.clone())
+                    .unwrap_or_default();
+                let own_vel = (
+                    pre.kinematics.vx_east_mps,
+                    pre.kinematics.vy_north_mps,
+                    pre.kinematics.vz_up_mps,
+                );
+                if let Some(adv) = evaluate_daa_conflict(&pos, own_vel, &contacts, &self.daa_cfg) {
+                    clear_ticks = 0;
+                    if self.guard.validate_target(&adv.yield_target_enu).is_ok() {
+                        self.fc
+                            .goto_enu(
+                                adv.yield_target_enu,
+                                13.0,
+                                FlightMode::Emergency,
+                                PowerMode::TransitLowPower,
+                            )
+                            .await?;
+                    }
+                    self.behavior = ActiveBehavior::DaaYield {
+                        resume,
+                        intruder_callsign: adv.intruder_callsign,
+                        clear_ticks,
+                    };
+                } else {
+                    clear_ticks += 1;
+                    if clear_ticks >= 12 {
+                        info!(
+                            drone = %self.drone_id,
+                            intruder = %intruder_callsign,
+                            "DAA clear: resuming interrupted mission"
+                        );
+                        self.ddil.push_event(format!(
+                            "DAA CLEAR ({}): Manned {} passed -> resuming mission",
+                            self.drone_id.to_uppercase(),
+                            intruder_callsign
+                        ));
+                        self.behavior = *resume;
+                        if matches!(self.behavior, ActiveBehavior::Mission { .. }) {
+                            self.dispatch_next_waypoint().await?;
+                        } else if matches!(self.behavior, ActiveBehavior::Rtb) {
+                            self.trigger_rtb("resume_after_daa").await?;
+                        }
+                    } else {
+                        self.behavior = ActiveBehavior::DaaYield {
+                            resume,
+                            intruder_callsign,
+                            clear_ticks,
+                        };
+                    }
+                }
+            }
             ActiveBehavior::TakeoffThenMission { task } => {
                 if self.fc.has_reached_target(2.0) {
                     self.behavior = ActiveBehavior::Mission { task, wp_idx: 0 };
@@ -706,7 +900,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                 }
             }
             ActiveBehavior::Mission { .. } => {
-                if self.fc.has_reached_target(3.5) {
+                if !advancing_detour && self.fc.has_reached_target(3.5) {
                     self.dispatch_next_waypoint().await?;
                 }
             }
@@ -820,7 +1014,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                 }
             }
             ActiveBehavior::Rtb => {
-                if self.fc.has_reached_target(2.5) {
+                if !advancing_detour && self.fc.has_reached_target(2.5) {
                     self.fc.land().await?;
                     self.behavior = ActiveBehavior::Land;
                 }

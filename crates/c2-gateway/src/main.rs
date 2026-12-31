@@ -16,13 +16,14 @@ use ed25519_dalek::SigningKey;
 use fleet_common::auth::{CommandSigner, Ed25519KeyringVerifier, Ed25519Signer};
 use fleet_common::cbba::SearchBundle;
 use fleet_common::fusion::fuse_track_observation;
-use fleet_common::geo::GeoOrigin;
+use fleet_common::geo::{enu_horizontal_distance_m, GeoOrigin};
 use fleet_common::hlc::now_unix_ms;
 use fleet_common::planner::{plan_area_search, plan_perimeter_patrol, FleetCandidate};
 use fleet_common::security::{generate_payload_cipher, CipherSuite, MissionKeyBundle};
 use fleet_common::store::EntityStore;
 use fleet_common::topics::{all_entities_selector, command_topic, entity_topic};
 use fleet_cot_bridge::entity_to_cot_xml;
+use fleet_edge_agent::daa::AirTrafficContact;
 use fleet_edge_agent::flight_controller::MockSimController;
 use fleet_edge_agent::live_agent::{
     DdilSimContext, LiveEdgeAgent, SharedDdilContext, SharedTargetWorld, SimulatedTarget,
@@ -31,13 +32,14 @@ use fleet_edge_agent::recorder::McapRecorder;
 use fleet_edge_agent::safety_guard::{
     EnergyGuardConfig, Geofence3d, KeepOutZone, SafetyEnergyGuard,
 };
+use fleet_misb_klv::{entity_to_misb_klv, verify_misb_klv_checksum, MISB_0601_UNIVERSAL_KEY};
 use fleet_mock_sim::MockDroneConfig;
 use fleet_net_chaos::{compute_mesh_topology, ChaosConfig, MeshTopology};
 use fleet_proto::command_payload::Command;
 use fleet_proto::{
-    AirTraffic, AssignMissionCommand, CommandPayload, Entity, GeoShape, GeoShapeKind, HoldCommand,
-    LandCommand, LocalEnuPosition, MissionKind, MissionTask, NavSource, PerchAndStareCommand, Pose,
-    Provenance, ReturnToBaseCommand, Track, Wgs84Position,
+    AirTraffic, AssignMissionCommand, CommandPayload, Entity, FlightMode, GeoShape, GeoShapeKind,
+    HoldCommand, LandCommand, LocalEnuPosition, MissionKind, MissionTask, NavSource,
+    PerchAndStareCommand, Pose, Provenance, ReturnToBaseCommand, Track, Wgs84Position,
 };
 use prost::Message;
 use rand::rngs::OsRng;
@@ -784,6 +786,7 @@ async fn post_demo_reset(State(state): State<Arc<AppState>>) -> impl IntoRespons
     }
     state.ddil.revoked_drones.write().unwrap().clear();
     state.ddil.keep_out_zones.write().unwrap().clear();
+    state.ddil.air_traffic.write().unwrap().clear();
     state.ddil.mission_bundles.lock().unwrap().clear();
     *state.active_polygon.lock().unwrap() = None;
 
@@ -1254,12 +1257,24 @@ async fn post_publish_entity(
             nav_source: NavSource::GpsStd as i32,
         });
         entity.air_traffic = Some(AirTraffic {
-            icao_hex: at.icao_hex,
+            icao_hex: at.icao_hex.clone(),
             callsign: at.callsign.clone(),
             source: "ADS-B In".into(),
         });
+        {
+            let mut contacts = state.ddil.air_traffic.write().unwrap();
+            contacts.retain(|c| c.id != id);
+            let hdg_rad = at.heading_deg.to_radians();
+            contacts.push(AirTrafficContact {
+                id: id.clone(),
+                icao_hex: at.icao_hex,
+                callsign: at.callsign.clone(),
+                pos_enu: enu,
+                vel_enu: (20.0 * hdg_rad.sin(), 20.0 * hdg_rad.cos(), 0.0),
+            });
+        }
         state.ddil.push_event(format!(
-            "ADS-B AIR TRAFFIC: {} ({:.0}m) ingested via Open Integration API",
+            "ADS-B AIR TRAFFIC: {} ({:.0}m) ingested -> DAA Supervisor active",
             at.callsign, at.alt_rel_m
         ));
     }
@@ -1466,6 +1481,215 @@ fn unix_secs_to_iso8601(secs: u64) -> String {
     let year = y + if m <= 2 { 1 } else { 0 };
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Pure Zero-Gap Predictive Relief-on-Station planner: when a tracking or relay aircraft nears its
+/// wind-aware RTB threshold, chooses the highest-energy standby drone at dock to relieve it before gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReliefPlan {
+    tired_drone_id: String,
+    relief_drone_id: String,
+    mission_kind: MissionKind,
+    mission_id: String,
+    altitude_m: u32,
+}
+
+fn find_relief_handoff_candidate(
+    entities: &[Entity],
+    killed: &HashSet<String>,
+    revoked: &HashSet<String>,
+) -> Option<ReliefPlan> {
+    let base_enu = LocalEnuPosition {
+        east_m: 0.0,
+        north_m: 0.0,
+        up_m: 0.0,
+    };
+    let mut tired: Option<(&Entity, MissionKind, String, f64)> = None;
+    let mut best_standby: Option<(&Entity, f64)> = None;
+
+    for e in entities {
+        if e.capability.is_none()
+            || e.track.is_some()
+            || killed.contains(&e.id)
+            || revoked.contains(&e.id)
+        {
+            continue;
+        }
+        let Some(fs) = e.flight_status.as_ref() else {
+            continue;
+        };
+        let Some(pwr) = e.power.as_ref() else {
+            continue;
+        };
+        let Some(pos) = e.pose.as_ref().and_then(|p| p.local_enu.as_ref()) else {
+            continue;
+        };
+
+        let mode = fs.mode;
+        if mode == FlightMode::TrackLoiter as i32 || mode == FlightMode::CommsRelay as i32 {
+            let transit_s = enu_horizontal_distance_m(&base_enu, pos) / 10.0 + 45.0;
+            if pwr.time_to_rtb_s <= transit_s || pwr.battery_pct <= 28.0 {
+                let (kind, mid, alt) = if mode == FlightMode::CommsRelay as i32 {
+                    (
+                        MissionKind::CommsRelay,
+                        format!("relief-relay-{}", e.id),
+                        88.0,
+                    )
+                } else {
+                    let tid = e
+                        .mission_task
+                        .as_ref()
+                        .map(|m| m.mission_id.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "track-vehicle-1".into());
+                    (MissionKind::TrackTarget, tid, pos.up_m.max(40.0))
+                };
+                tired = Some((e, kind, mid, alt));
+            }
+        } else if (mode == FlightMode::Disarmed as i32 || mode == FlightMode::Idle as i32)
+            && pwr.battery_pct >= 55.0
+        {
+            let better = best_standby
+                .map(|(_, b)| pwr.battery_pct > b)
+                .unwrap_or(true);
+            if better {
+                best_standby = Some((e, pwr.battery_pct));
+            }
+        }
+    }
+
+    let (tired_ent, mission_kind, mission_id, alt) = tired?;
+    let (relief_ent, _) = best_standby?;
+    if tired_ent.id == relief_ent.id {
+        return None;
+    }
+    Some(ReliefPlan {
+        tired_drone_id: tired_ent.id.clone(),
+        relief_drone_id: relief_ent.id.clone(),
+        mission_kind,
+        mission_id,
+        altitude_m: alt.round() as u32,
+    })
+}
+
+/// Spawns a live moving crewed helicopter (`MEDEVAC-1`) flying across the mission sector to
+/// demonstrate real-time FAA Part 108 cooperative ADS-B Detect-and-Avoid (DAA) right-of-way yielding.
+async fn post_chaos_adsb_intruder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let intruder_id = "adsb-medevac1".to_string();
+    let callsign = "MEDEVAC-1".to_string();
+    let icao_hex = "A1B2C3".to_string();
+    state.ddil.push_event(
+        "ADS-B INTRUDER: Manned helicopter MEDEVAC-1 entering sector at 55m (FAA Part 108 DAA active)",
+    );
+
+    let bg = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut east_m = -280.0;
+        let north_m = 155.0;
+        let alt_rel_m = 55.0;
+        let speed_mps = 24.0;
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+
+        while east_m <= 420.0 {
+            tick.tick().await;
+            let pos_enu = LocalEnuPosition {
+                east_m,
+                north_m,
+                up_m: alt_rel_m,
+            };
+            let wgs = bg.origin.enu_to_wgs84(&pos_enu);
+            let now = now_unix_ms();
+
+            {
+                let mut contacts = bg.ddil.air_traffic.write().unwrap();
+                contacts.retain(|c| c.id != intruder_id);
+                contacts.push(AirTrafficContact {
+                    id: intruder_id.clone(),
+                    icao_hex: icao_hex.clone(),
+                    callsign: callsign.clone(),
+                    pos_enu,
+                    vel_enu: (speed_mps, 0.0, 0.0),
+                });
+            }
+
+            let ent = Entity {
+                id: intruder_id.clone(),
+                updated_hlc_ms: now,
+                updated_hlc_counter: 1,
+                origin_node_id: "adsb-in-receiver".into(),
+                expires_at_ms: now + 3_000,
+                pose: Some(Pose {
+                    global: Some(wgs),
+                    local_enu: Some(pos_enu),
+                    heading_deg: 90.0,
+                    position_std_m: 3.0,
+                    nav_source: NavSource::GpsStd as i32,
+                }),
+                air_traffic: Some(AirTraffic {
+                    icao_hex: icao_hex.clone(),
+                    callsign: callsign.clone(),
+                    source: "ADS-B Out (Manned)".into(),
+                }),
+                ..Default::default()
+            };
+            bg.store.lock().unwrap().merge(ent);
+            east_m += speed_mps * 0.2;
+        }
+
+        bg.ddil
+            .air_traffic
+            .write()
+            .unwrap()
+            .retain(|c| c.id != intruder_id);
+        bg.ddil
+            .push_event("ADS-B CLEAR: Manned helicopter MEDEVAC-1 exited sector airspace");
+    });
+
+    Json(serde_json::json!({
+        "ok": true,
+        "callsign": "MEDEVAC-1",
+        "alt_rel_m": 55.0,
+        "speed_mps": 24.0
+    }))
+}
+
+/// Exports a spec-compliant **MISB ST 0601.19** UAS Datalink Local Set KLV telemetry packet
+/// (STANAG 4609 interop) for the requested aircraft.
+async fn get_misb_klv(
+    State(state): State<Arc<AppState>>,
+    Path(drone_id): Path<String>,
+) -> impl IntoResponse {
+    let entity = {
+        let store = state.store.lock().unwrap();
+        store.get(&drone_id).cloned()
+    };
+    let Some(ent) = entity else {
+        return (StatusCode::NOT_FOUND, "aircraft entity not found").into_response();
+    };
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let Some(pkt) = entity_to_misb_klv(&ent, "openfleet-isr", now_us) else {
+        return (StatusCode::BAD_REQUEST, "entity has no global WGS84 pose").into_response();
+    };
+    Json(serde_json::json!({
+        "standard": "MISB ST 0601.19 (STANAG 4609)",
+        "drone_id": drone_id,
+        "universal_key_hex": hex::encode(MISB_0601_UNIVERSAL_KEY),
+        "packet_len_bytes": pkt.bytes.len(),
+        "packet_hex": hex::encode(&pkt.bytes),
+        "checksum_hex": format!("0x{:04x}", pkt.checksum),
+        "checksum_valid": verify_misb_klv_checksum(&pkt.bytes),
+        "timestamp_us": pkt.timestamp_us,
+        "sensor_lat_deg": pkt.sensor_lat_deg,
+        "sensor_lon_deg": pkt.sensor_lon_deg,
+        "sensor_alt_amsl_m": pkt.sensor_alt_m,
+        "platform_heading_deg": pkt.platform_heading_deg,
+        "frame_center_lat_deg": pkt.frame_center_lat_deg,
+        "frame_center_lon_deg": pkt.frame_center_lon_deg
+    }))
+    .into_response()
 }
 
 async fn get_cot_xml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1758,6 +1982,51 @@ async fn main() -> Result<()> {
                 let topo = compute_mesh_topology(origin, &base_id, &base_enu, &positions, &chaos);
                 *topo_state.ddil.topology.write().unwrap() = topo;
 
+                // Zero-Gap Predictive Relief-on-Station check (every ~2s).
+                if tick_count.is_multiple_of(10) {
+                    let relief = {
+                        let st = topo_state.store.lock().unwrap();
+                        let entities: Vec<Entity> = st.all().into_iter().cloned().collect();
+                        let killed = topo_state.ddil.chaos.read().unwrap().killed_drones.clone();
+                        let revoked = topo_state.ddil.revoked_drones.read().unwrap().clone();
+                        find_relief_handoff_candidate(&entities, &killed, &revoked)
+                    };
+                    if let Some(plan) = relief {
+                        topo_state.ddil.push_event(format!(
+                            "ZERO-GAP RELIEF: Launching {} to relieve {} on {} before RTB",
+                            plan.relief_drone_id.to_uppercase(),
+                            plan.tired_drone_id.to_uppercase(),
+                            plan.mission_id
+                        ));
+                        let _ = topo_state
+                            .send_signed_command(
+                                &plan.relief_drone_id,
+                                CommandPayload {
+                                    command: Some(Command::AssignMission(AssignMissionCommand {
+                                        task: Some(MissionTask {
+                                            mission_id: plan.mission_id,
+                                            kind: plan.mission_kind as i32,
+                                            waypoints: Vec::new(),
+                                            assigned_altitude_m: plan.altitude_m as f64,
+                                            progress_pct: 0.0,
+                                        }),
+                                    })),
+                                },
+                            )
+                            .await;
+                        let _ = topo_state
+                            .send_signed_command(
+                                &plan.tired_drone_id,
+                                CommandPayload {
+                                    command: Some(Command::Rtb(ReturnToBaseCommand {
+                                        reason: "zero_gap_relief_handoff".into(),
+                                    })),
+                                },
+                            )
+                            .await;
+                    }
+                }
+
                 if topo_state.ws_tx.receiver_count() > 0 {
                     topo_state.broadcast_now();
                 }
@@ -1865,6 +2134,7 @@ async fn main() -> Result<()> {
         .route("/api/drones/{drone_id}/command", post(post_drone_command))
         .route("/api/chaos/cellular", post(post_chaos_cellular))
         .route("/api/chaos/gps-jamming", post(post_chaos_gps_jamming))
+        .route("/api/chaos/adsb-intruder", post(post_chaos_adsb_intruder))
         .route("/api/chaos/kill/{drone_id}", post(post_chaos_kill))
         .route(
             "/api/security/revoke/{drone_id}",
@@ -1875,6 +2145,7 @@ async fn main() -> Result<()> {
         .route("/api/demo/reset", post(post_demo_reset))
         .route("/api/copilot/plan", post(post_copilot_plan))
         .route("/api/interop/cot", get(get_cot_xml))
+        .route("/api/interop/klv/{drone_id}", get(get_misb_klv))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -1911,5 +2182,83 @@ mod tests {
         );
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
         assert!(decode_base64("!!!invalid!!!").is_err());
+    }
+
+    #[test]
+    fn predictive_relief_selects_highest_energy_standby_before_rtb_gap() {
+        use fleet_proto::{FlightStatus, PowerState, VehicleCapability};
+
+        let tired = Entity {
+            id: "drone-1".into(),
+            capability: Some(VehicleCapability::default()),
+            pose: Some(Pose {
+                local_enu: Some(LocalEnuPosition {
+                    east_m: 200.0,
+                    north_m: 150.0,
+                    up_m: 45.0,
+                }),
+                ..Default::default()
+            }),
+            power: Some(PowerState {
+                battery_pct: 25.0,
+                time_to_rtb_s: 55.0,
+                ..Default::default()
+            }),
+            flight_status: Some(FlightStatus {
+                mode: FlightMode::TrackLoiter as i32,
+                armed: true,
+                ..Default::default()
+            }),
+            mission_task: Some(MissionTask {
+                mission_id: "track-vehicle-1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let standby_mid = Entity {
+            id: "drone-2".into(),
+            capability: Some(VehicleCapability::default()),
+            pose: Some(Pose {
+                local_enu: Some(LocalEnuPosition::default()),
+                ..Default::default()
+            }),
+            power: Some(PowerState {
+                battery_pct: 70.0,
+                ..Default::default()
+            }),
+            flight_status: Some(FlightStatus {
+                mode: FlightMode::Disarmed as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let standby_full = Entity {
+            id: "drone-3".into(),
+            capability: Some(VehicleCapability::default()),
+            pose: Some(Pose {
+                local_enu: Some(LocalEnuPosition::default()),
+                ..Default::default()
+            }),
+            power: Some(PowerState {
+                battery_pct: 98.0,
+                ..Default::default()
+            }),
+            flight_status: Some(FlightStatus {
+                mode: FlightMode::Disarmed as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let plan = find_relief_handoff_candidate(
+            &[tired, standby_mid, standby_full],
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .expect("expected zero-gap relief handoff");
+        assert_eq!(plan.tired_drone_id, "drone-1");
+        assert_eq!(plan.relief_drone_id, "drone-3");
+        assert_eq!(plan.mission_kind, MissionKind::TrackTarget);
+        assert_eq!(plan.mission_id, "track-vehicle-1");
     }
 }
