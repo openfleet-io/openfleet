@@ -136,7 +136,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p desktop-dist
-          find apps/c2-desktop/target/release/bundle -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} desktop-dist/ \;
+          find apps/c2-desktop/target/release/bundle -type f \( -name "OpenFleet*.msi" -o -name "OpenFleet*.exe" -o -name "OpenFleet*.deb" -o -name "OpenFleet*.AppImage" \) -exec cp {} desktop-dist/ \;
           ls -lh desktop-dist/
       - uses: actions/upload-artifact@v4
         with:
