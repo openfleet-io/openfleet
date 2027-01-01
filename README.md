@@ -11,7 +11,7 @@ OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) p
 
 ![OpenFleet Live Tactical C2 Demo](docs/assets/openfleet_demo.gif)
 
-*Uncut 8-beat OpenFleet v0.7 walkthrough: Quick Launch ISR Sector -> Cellular Blackout & 88m Airborne Comms Relay -> Live Keep-Out No-Fly Zone & Detour -> Manned Helicopter ADS-B DAA Yielding -> Multi-Domain Fleet (Fixed-Wing, VTOL, UGV, USV) & 3-Drone RF Jammer TDOA -> Live EO/IR Gimbal HUD + MISB ST 0601.19 KLV -> 50-UAS Swarm Scale Mode -> MCAP Mission Replay. Full HD 90-second MP4 available in the [v0.7.0 Release Assets](https://github.com/openfleet-io/openfleet/releases/tag/v0.7.0).*
+*Uncut 8-beat OpenFleet v0.7 walkthrough: Quick Launch ISR Sector -> Cellular Blackout & 88m Airborne Comms Relay -> Live Keep-Out No-Fly Zone & Detour -> Manned Helicopter ADS-B DAA Yielding -> Multi-Domain Fleet (Fixed-Wing, VTOL, UGV, USV) & 3-Drone RF Jammer TDOA -> Live EO/IR Gimbal HUD + MISB ST 0601.19 KLV -> 50-UAS Swarm Scale Mode -> MCAP Mission Replay. Full HD 90-second MP4 and Windows/Linux desktop installers available in the [Latest Release Assets](https://github.com/openfleet-io/openfleet/releases/latest).*
 
 ---
 
