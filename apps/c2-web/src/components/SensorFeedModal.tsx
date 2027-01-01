@@ -285,6 +285,8 @@ export default function SensorFeedModal({
         <div className="sensor-footer">
           <div className="sensor-stream-row">
             <input
+              id="sensor-stream-url"
+              name="sensorStreamUrl"
               type="text"
               className="sensor-url-input mono"
               placeholder="Optional Phase 3 live MJPEG/HTTP camera URL (e.g. http://jetson-1:8081/stream.mjpg)"

@@ -522,14 +522,19 @@ body,
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
 }
 
 .power-tag {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10px;
+  font-size: 9.5px;
   color: #94a3b8;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .btn-group {

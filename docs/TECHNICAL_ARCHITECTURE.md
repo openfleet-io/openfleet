@@ -1,6 +1,6 @@
 # OpenFleet: Technical Architecture & Engineering Specification
 
-**Version:** 0.5 (Phases 0-2 + Pluggable Security + Edge Vision + BVLOS DAA/Detour/Relief + MISB ST 0601 KLV + Real SITL)  
+**Version:** 0.6 (Full Software Suite Complete: Replay/AAR, Signed A/B OTA + ARM64 CI, Live EO/IR KLV HUD, Local LLM Copilot, GeoJSON, BVLOS DAA/Detour, Real SITL)  
 **License:** Apache-2.0 (Open Core) with Modular Enterprise Extensions (`extensions/`)  
 **Stack:** Pure Rust (`tokio`, `zenoh`, `prost`, `axum`, `ed25519-dalek`, `chacha20poly1305`, `aes-gcm`, `mavlink`, `mcap`) + React 19 / TypeScript / MapLibre GL / Deck.gl + Python SDK & ONNX Edge Vision
 
@@ -92,6 +92,8 @@ flowchart LR
 | `crates/c2-gateway/` | `fleet-c2-gateway` | Open Core (Apache-2.0) | Axum REST/WS C2 server, Zenoh AEAD subscriber, multi-drone Track Fusion + thumbnail storage, Zero-Gap Predictive Relief supervisor, Geo-C2 Lease Handoff, MISB KLV + CoT export, MCAP recorder |
 | `extensions/cot-bridge/` | `fleet-cot-bridge` | Modular Extension | ATAK Cursor-on-Target (CoT) XML serializer for friendly UAS, ADS-B traffic, and detected ISR tracks |
 | `extensions/misb-klv/` | `fleet-misb-klv` | Modular Extension | Zero-dependency pure-Rust MISB ST 0601.19 (STANAG 4609) KLV binary metadata packet encoder with BCC-16 checksum verification |
+| `extensions/fleet-ota/` | `fleet-ota` + `fleet-ota-cli` | Modular Extension | Ed25519 + SHA-256 signed air-gapped A/B OTA manifest verifier, atomic slot manager, rollback watchdog, and CLI bundler |
+| `deploy/` | `systemd` + `ota-watchdog.sh` | Hardware Kit | Production ARM64 companion systemd service + automatic boot rollback watchdog (see `docs/HARDWARE_BRINGUP.md`) |
 | `apps/c2-web/` | `openfleet-c2-web` | Open Core (Apache-2.0) | React 19 + TypeScript + Vite + MapLibre GL + Deck.gl dark tactical 3D map HUD with Edge Vision Snapshot & MISB KLV modals |
 | `perception/` | `perception/` | Open Core (Apache-2.0) | ONNX Runtime YOLOv8/v11 object detector, WGS84 ray-cast geo-projection, IoU multi-object tracker, and compact JPEG thumbnail sidecar |
 | `sdk/python/` | `openfleet_sdk.py` | Open Core (Apache-2.0) | Zero-dependency Python SDK for custom AI detectors, trackers, and mission scripting |
@@ -262,7 +264,12 @@ Default bind: `127.0.0.1:8080` (proxied by Vite on `127.0.0.1:5173`).
 | `POST /api/tasks` | `{ kind, polygon?, track_id?, drone_id? }` | Unified declarative tasking (`AREA_SEARCH`, `PERIMETER_PATROL`, `COMMS_RELAY`, `TRACK_TARGET`, `PERCH_SENTINEL`) |
 | `POST /api/missions/search` | `{ polygon: [[lon,lat],...], lane_spacing_m }` | Runs energy-weighted polygon decomposition, arms CBBA bundles, dispatches AEAD+Ed25519 commands |
 | `POST /api/missions/patrol` | `{ polygon: [[lon,lat],...] }` | Dispatches equidistant closed-loop perimeter patrol |
-| `POST /api/copilot/plan` | `{ prompt }` | Offline AI Mission Copilot drafting structured multi-step proposals for commander Ed25519 approval |
+| `POST /api/copilot/plan` | `{ prompt }` | Offline Mission Copilot (optional local OpenAI-compatible LLM via `--copilot-llm-url` + deterministic offline fallback & grounded fleet Q&A) |
+| `GET /api/replay/frames` | `ReplayResponse` JSON | Rolling 1 Hz MCAP mission history + tagged operational milestones (`DAA`, `NFZ`, `RELIEF`, `COMMS`, `SECURITY`) |
+| `GET /api/reports/aar` | HTML (print-to-PDF) or `?format=json` | One-click After-Action & FAA Part 108 Compliance Audit Report |
+| `GET /api/ota/status` | JSON A/B slot state | Reports active signed air-gapped A/B OTA slot, version, and signing suite (`ed25519+sha256`) |
+| `GET /api/export/geojson` | `application/geo+json` | Exports active mission polygon, Keep-Out NFZs, aircraft, and tracks as RFC 7946 GeoJSON |
+| `POST /api/import/geojson` | RFC 7946 `FeatureCollection` | Imports site GeoJSON Keep-Out NFZs and/or search polygons straight into the fleet |
 | `POST /api/tracks/{track_id}/assign` | `{ track_id, assigned_drone_id }` | Selects unassigned highest-energy aircraft for `TRACK_LOITER` and pushes instant UI sync |
 | `POST /api/drones/{drone_id}/command` | `{ action: "rtb" \| "hold" \| "land" \| "perch" }` | Sends signed single-aircraft tactical override |
 | `POST /api/chaos/cellular` | `{ enabled: bool }` | Toggles global cellular blackout (DDIL mode) |
@@ -275,11 +282,11 @@ Default bind: `127.0.0.1:8080` (proxied by Vite on `127.0.0.1:5173`).
 | `GET /api/interop/cot` | `application/xml` | Exports live fleet (`a-f-A-M-H-Q`) and tracks (`a-u-G`) as ATAK Cursor-on-Target XML |
 | `GET /api/interop/klv/{drone_id}` | JSON (`packet_hex`, `checksum_valid`, fields) | Encodes live drone telemetry into a spec-compliant **MISB ST 0601.19 (STANAG 4609)** KLV binary packet with verified BCC-16 checksum |
 
-### 7.2 MCAP Black-Box Flight Recorder (`crates/edge-agent/src/recorder.rs`)
-All decrypted `fleet.v1.Entity` messages are recorded with nanosecond timestamps into standard **MCAP** containers (`logs/phase0_demo.mcap`, `logs/c2_live_session.mcap`) compatible with **Foxglove Studio** for deterministic swarm replay and FAA Part 108 audit trails.
+### 7.2 MCAP Black-Box Flight Recorder, Replay & AAR (`crates/edge-agent/src/recorder.rs` + `crates/c2-gateway/src/aar.rs`)
+All decrypted `fleet.v1.Entity` messages are recorded with nanosecond timestamps into standard **MCAP** containers (`logs/c2_live_session.mcap`) readable via `McapRecorder::read_entities` and **Foxglove Studio**, paired with an in-browser 1 Hz **Mission Replay** scrubber (`1x / 4x / 10x`) and one-click **After-Action & FAA Part 108 Audit Report** (`GET /api/reports/aar`).
 
 ### 7.3 Tactical C2 Frontend (`apps/c2-web`)
-Built with React 19, TypeScript, **MapLibre GL**, and **Deck.gl (`MapboxOverlay`)** rendering 14 synchronized GPU layers over darkened Esri World Imagery (with offline `#090e17` fallback + 100m tactical grid), including crimson Keep-Out No-Fly Zone polygons + interactive **Draw No-Fly Zone** tool, amber ADS-B `AirTraffic` contacts + **Manned Heli (DAA)** trigger, clickable **Edge Vision Snapshot** thumbnails + inspection modal, **MISB 0601 KLV** live binary packet inspector modal, live `TaskStatus` progress bars on fleet cards, multi-sensor `Provenance` lineage with stale decay on tracks, and an offline **AI Mission Copilot** command bar.
+Built with React 19, TypeScript, **MapLibre GL**, and **Deck.gl (`MapboxOverlay`)** rendering 14 synchronized GPU layers over darkened Esri World Imagery (with offline `#090e17` fallback + 100m tactical grid), including crimson Keep-Out No-Fly Zone polygons + interactive **Draw No-Fly Zone** & **GeoJSON Import/Export**, amber ADS-B `AirTraffic` contacts + **Manned Heli (DAA)** trigger, clickable **Edge Vision Snapshot** thumbnails, **Live EO/IR Sensor Feed** modal synced at 2 Hz with **MISB ST 0601.19 KLV** HUD + Phase 3 external MJPEG stream attach, in-browser **MCAP Mission Replay** timeline scrubber with milestone chips, one-click **AAR Report**, live `TaskStatus` progress bars, multi-sensor `Provenance` lineage, and the offline/local-LLM **AI Mission Copilot** command bar.
 
 ---
 
@@ -311,26 +318,26 @@ OpenFleet applies AI selectively across four decoupled tiers while keeping fligh
 
 ## 10. Verification Suite & Developer Runbook
 
-### Automated Unit Test Matrix (32 Rust + 5 Python Passing, 0 Clippy/Rustdoc/Ruff/ESLint Warnings)
+### Automated Unit Test Matrix (39 Rust + 5 Python Passing, 0 Clippy/Rustdoc/Ruff/ESLint Warnings)
 | Crate / Package | Test Suite | Verified Guarantee |
 | :--- | :--- | :--- |
 | `fleet-common` (16) | `geo`, `hlc`, `store` (4) | Sub-mm ENU <-> WGS84 projection, HLC monotonicity, LWW partial CRDT merges, TTL expiration pruning |
 | `fleet-common` | `security` & `auth` (6) | Pluggable ChaCha20 / AES-256-GCM / No-Op suite isolation, AAD binding, `ReplayGuard`, `MissionKeyBundle`, pluggable Ed25519 signer/verifier |
 | `fleet-common` | `planner`, `cbba`, `fusion` (6) | Energy-weighted search, perimeter patrol, polygon containment, 2D visibility-graph NFZ detours, CBBA lane healing, inverse-variance track fusion & `Provenance` |
-| `fleet-edge-agent` (8) | `safety_guard` (4) | 3D keep-in geofence, dynamic Keep-Out `GeoShape` polygons, headwind/tailwind RTB math, cold-weather derating |
-| `fleet-edge-agent` | `daa` (2) | 3D CPA manned-aircraft conflict yield trigger + clear recovery, vertical well-clear overflight ignore |
-| `fleet-edge-agent` | `mavlink_fc` & `nav_supervisor` (2) | PX4 `OFFBOARD` pre-stream, ArduPilot auto-detect + `HOME_POSITION`/`COMMAND_ACK`, GPS-jamming VIO->TRN failover |
+| `fleet-edge-agent` (9) | `safety_guard` (4) | 3D keep-in geofence, dynamic Keep-Out `GeoShape` polygons, headwind/tailwind RTB math, cold-weather derating |
+| `fleet-edge-agent` | `daa`, `mavlink_fc`, `nav_supervisor`, `recorder` (5) | 3D CPA DAA yield/ignore, PX4/ArduPilot MAVLink v2, GPS-jamming VIO->TRN failover, MCAP write+read roundtrip |
 | `fleet-mock-sim` (1) | `takeoff_transit_land_and_perch_power_savings` | Kinematic physics, NaN guard, 0W propulsion perch savings, home-dock auto-recharge |
 | `fleet-net-chaos` (2) | `airborne_relay_...`, `cellular_dead_zone_...` | 2-hop 85m airborne relay BFS bridging, dead-zone & killed-node exclusion |
 | `fleet-cot-bridge` (1) | `generates_valid_atak_cot_xml_for_uas_and_tracks` | Standards-compliant ATAK CoT `<event>` XML for UAS, ADS-B, and fused tracks |
 | `fleet-misb-klv` (1) | `encodes_and_verifies_spec_compliant_misb_0601_klv_packet` | MISB ST 0601.19 Universal Key framing, BER length, WGS84/FOV scaling, BCC-16 checksum verification |
-| `fleet-c2-gateway` (3) | `iso8601`, `decode_base64`, `predictive_relief` | UTC RFC 3339 timestamps, zero-dep JPEG base64 thumbnail validation, Zero-Gap Predictive Relief standby selection |
+| `fleet-ota` (2) | `signs_verifies...`, `ab_slot_manager...` | Ed25519+SHA-256 OTA verification, tamper rejection, atomic A/B swap, health confirm & automatic rollback |
+| `fleet-c2-gateway` (7) | `iso8601`, `decode_base64`, `relief`, `copilot_llm` (2), `aar`, `geojson` | UTC timestamps, JPEG thumbnail validation, Zero-Gap Relief, LLM endpoint allowlist + JSON parse, AAR HTML/metrics, RFC 7946 GeoJSON |
 | `sdk/python` + `perception/` (5) | `test_sdk` (2) & `test_perception` (3) | Python SDK entity publishing, WGS84 camera ray-cast geo-projection, IoU tracking, JPEG thumbnail framing |
 
 ### Quick Developer Commands
 
 ```bash
-# Strict lints, full workspace unit tests (32 Rust + 5 Python), and Rustdoc check
+# Strict lints, full workspace unit tests (39 Rust + 5 Python), and Rustdoc check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python -m unittest discover -s sdk/python -v

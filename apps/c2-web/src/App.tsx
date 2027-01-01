@@ -1252,6 +1252,8 @@ export default function App() {
         >
           <Sparkles size={15} className="copilot-icon" />
           <input
+            id="copilot-prompt"
+            name="copilotPrompt"
             className="copilot-input"
             type="text"
             placeholder='Mission Copilot: "Search east & deploy relay", "Spawn medevac heli", or "Fleet battery status?"'
