@@ -14,8 +14,9 @@ use fleet_edge_agent::live_agent::{
 use fleet_edge_agent::mavlink_fc::{AutopilotStack, MavlinkConfig, MavlinkController};
 use fleet_edge_agent::safety_guard::{EnergyGuardConfig, Geofence3d, SafetyEnergyGuard};
 use fleet_mock_sim::MockDroneConfig;
+use fleet_ota::AbSlotManager;
 use fleet_proto::LocalEnuPosition;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -60,6 +61,30 @@ struct Args {
     /// Explicit Zenoh connect peer endpoint(s) (e.g. `tcp/192.0.2.10:7447`) when multicast is filtered.
     #[arg(long = "zenoh-connect")]
     zenoh_connect: Vec<String>,
+
+    /// Shared mission GeoOrigin WGS84 latitude (deg) for local ENU projection.
+    #[arg(long, default_value_t = 37.4275)]
+    origin_lat: f64,
+
+    /// Shared mission GeoOrigin WGS84 longitude (deg) for local ENU projection.
+    #[arg(long, default_value_t = -122.1697)]
+    origin_lon: f64,
+
+    /// Shared mission GeoOrigin AMSL altitude (m).
+    #[arg(long, default_value_t = 30.0)]
+    origin_alt: f64,
+
+    /// Maximum legal flight altitude AGL enforced by SafetyEnergyGuard (m).
+    #[arg(long, default_value_t = 120.0)]
+    max_alt_m: f64,
+
+    /// Horizontal keep-in geofence half-width enforced by SafetyEnergyGuard (m).
+    #[arg(long, default_value_t = 1500.0)]
+    geofence_radius_m: f64,
+
+    /// Optional A/B OTA root directory; if set, confirms the booted slot healthy once Zenoh + FC init succeed.
+    #[arg(long)]
+    ota_root: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -72,7 +97,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
+    let origin = GeoOrigin::new(args.origin_lat, args.origin_lon, args.origin_alt);
     let mut zcfg = zenoh::Config::default();
     if !args.zenoh_listen.is_empty() {
         let json = format!(
@@ -120,7 +145,29 @@ async fn main() -> Result<()> {
         ddil_ctx.cipher = generate_payload_cipher(suite);
     }
     let ddil: SharedDdilContext = Arc::new(ddil_ctx);
-    let guard = SafetyEnergyGuard::new(Geofence3d::default(), EnergyGuardConfig::default());
+    let r = args.geofence_radius_m.abs().max(100.0);
+    let geofence = Geofence3d {
+        min_east_m: -r,
+        max_east_m: r,
+        min_north_m: -r,
+        max_north_m: r,
+        min_alt_m: 0.0,
+        max_alt_m: args.max_alt_m.max(20.0),
+    };
+    let guard = SafetyEnergyGuard::new(geofence, EnergyGuardConfig::default());
+
+    if let Some(ota_root) = &args.ota_root {
+        match AbSlotManager::open(ota_root, env!("CARGO_PKG_VERSION"))
+            .and_then(|mgr| mgr.confirm_healthy())
+        {
+            Ok(st) => info!(
+                slot = ?st.active_slot,
+                version = %st.active_version,
+                "Confirmed A/B OTA boot slot healthy"
+            ),
+            Err(err) => warn!(%err, "Failed to confirm A/B OTA boot slot"),
+        }
+    }
 
     match args.fc.as_str() {
         "mavlink" => {

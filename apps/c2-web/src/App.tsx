@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   BatteryCharging,
   Crosshair,
+  Download,
   Eye,
   FileCode2,
   FileText,
@@ -21,6 +22,7 @@ import {
   ShieldOff,
   Sparkles,
   Trash2,
+  Upload,
   Video,
   Wifi,
   WifiOff,
@@ -105,6 +107,7 @@ export default function App() {
   const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const geojsonInputRef = useRef<HTMLInputElement | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -448,6 +451,36 @@ export default function App() {
   const openAarReport = () => {
     window.open('/api/reports/aar', '_blank', 'noopener,noreferrer');
     notify('Opened After-Action & FAA Part 108 Compliance Report');
+  };
+
+  const exportGeoJson = () => {
+    window.open('/api/export/geojson', '_blank', 'noopener,noreferrer');
+    notify('Exported active mission, NFZs & tracks as RFC 7946 GeoJSON');
+  };
+
+  const handleImportGeoJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await safeFetch('/api/import/geojson', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      if (res?.ok) {
+        const data = await res.json();
+        notify(
+          `GeoJSON imported: ${data.imported_nfzs} NFZ(s)${data.launched_search ? ' + Search launched' : ''}`
+        );
+      } else if (res) {
+        notify(`GeoJSON import failed: ${await res.text()}`);
+      }
+    } catch {
+      notify('Invalid GeoJSON file.');
+    }
   };
 
   const draftCopilotMission = async (promptText?: string) => {
@@ -830,15 +863,37 @@ export default function App() {
 
           <div className="draw-row">
             <button className="btn btn-secondary" onClick={openCotPreview}>
-              <FileCode2 size={13} /> ATAK CoT
+              <FileCode2 size={13} /> CoT
             </button>
             <button
               className="btn btn-secondary"
               onClick={openKlvPreview}
               title="Inspect live binary MISB ST 0601.19 KLV telemetry packet (STANAG 4609)"
             >
-              <FileCode2 size={13} /> MISB 0601 KLV
+              <FileCode2 size={13} /> KLV
             </button>
+            <button
+              className="btn btn-secondary"
+              onClick={exportGeoJson}
+              title="Export mission, Keep-Out NFZs, and tracks as GeoJSON (QGIS / ATAK / Google Earth)"
+            >
+              <Download size={12} /> GeoJSON
+            </button>
+            <button
+              className="btn btn-secondary"
+              style={{ flex: 'none', padding: '7px 8px' }}
+              onClick={() => geojsonInputRef.current?.click()}
+              title="Import site GeoJSON Keep-Out NFZs or Search polygon"
+            >
+              <Upload size={12} />
+            </button>
+            <input
+              ref={geojsonInputRef}
+              type="file"
+              accept=".geojson,.json,application/geo+json"
+              style={{ display: 'none' }}
+              onChange={handleImportGeoJsonFile}
+            />
           </div>
 
           <div className="draw-row">

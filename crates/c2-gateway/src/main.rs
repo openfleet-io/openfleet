@@ -102,6 +102,18 @@ struct Args {
         default_value = "qwen2.5:7b-instruct"
     )]
     copilot_llm_model: String,
+
+    /// Shared mission GeoOrigin WGS84 latitude (deg) for local ENU projection.
+    #[arg(long, default_value_t = 37.4275)]
+    origin_lat: f64,
+
+    /// Shared mission GeoOrigin WGS84 longitude (deg) for local ENU projection.
+    #[arg(long, default_value_t = -122.1697)]
+    origin_lon: f64,
+
+    /// Shared mission GeoOrigin AMSL altitude (m).
+    #[arg(long, default_value_t = 30.0)]
+    origin_alt: f64,
 }
 
 struct AppState {
@@ -1348,6 +1360,205 @@ async fn get_ota_status(State(state): State<Arc<AppState>>) -> impl IntoResponse
     }
 }
 
+/// Builds a standard RFC 7946 GeoJSON `FeatureCollection` containing the active mission polygon,
+/// all Keep-Out No-Fly Zones, aircraft positions, and fused ISR tracks (QGIS / Google Earth / CalTopo).
+fn build_geojson_feature_collection(
+    entities: &[Entity],
+    active_mission: Option<&MissionAreaDto>,
+) -> serde_json::Value {
+    let mut features: Vec<serde_json::Value> = Vec::new();
+
+    if let Some(m) = active_mission {
+        if m.polygon.len() >= 3 {
+            let mut ring = m.polygon.clone();
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "properties": {
+                    "role": m.kind,
+                    "mission_id": m.mission_id,
+                    "name": format!("Active {} ({})", m.kind, m.mission_id)
+                },
+                "geometry": { "type": "Polygon", "coordinates": [ring] }
+            }));
+        }
+    }
+
+    for e in entities {
+        if let Some(gs) = e.geo_shape.as_ref() {
+            if gs.polygon.len() >= 3 {
+                let mut ring: Vec<[f64; 2]> =
+                    gs.polygon.iter().map(|p| [p.lon_deg, p.lat_deg]).collect();
+                if ring.first() != ring.last() {
+                    ring.push(ring[0]);
+                }
+                features.push(serde_json::json!({
+                    "type": "Feature",
+                    "properties": {
+                        "id": e.id,
+                        "role": "keep_out",
+                        "label": gs.label,
+                        "min_alt_m": gs.min_alt_m,
+                        "max_alt_m": gs.max_alt_m
+                    },
+                    "geometry": { "type": "Polygon", "coordinates": [ring] }
+                }));
+            }
+        } else if let Some(g) = e.pose.as_ref().and_then(|p| p.global.as_ref()) {
+            let role = if e.track.is_some() {
+                "track"
+            } else if e.air_traffic.is_some() {
+                "air_traffic"
+            } else {
+                "drone"
+            };
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "properties": {
+                    "id": e.id,
+                    "role": role,
+                    "alt_rel_m": g.alt_rel_m,
+                    "classification": e.track.as_ref().map(|t| t.classification.clone()),
+                    "callsign": e.air_traffic.as_ref().map(|a| a.callsign.clone())
+                },
+                "geometry": { "type": "Point", "coordinates": [g.lon_deg, g.lat_deg, g.alt_amsl_m] }
+            }));
+        }
+    }
+
+    serde_json::json!({
+        "type": "FeatureCollection",
+        "features": features
+    })
+}
+
+async fn get_export_geojson(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let entities: Vec<Entity> = {
+        let st = state.store.lock().unwrap();
+        st.all().into_iter().cloned().collect()
+    };
+    let active_mission = state.active_polygon.lock().unwrap().clone();
+    let fc = build_geojson_feature_collection(&entities, active_mission.as_ref());
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/geo+json"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"openfleet_mission.geojson\"",
+            ),
+        ],
+        serde_json::to_string_pretty(&fc).unwrap_or_else(|_| "{}".into()),
+    )
+}
+
+async fn post_import_geojson(
+    State(state): State<Arc<AppState>>,
+    Json(doc): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let Some(features) = doc.get("features").and_then(|v| v.as_array()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "expected GeoJSON FeatureCollection with features[]",
+        )
+            .into_response();
+    };
+
+    let mut imported_nfzs = 0usize;
+    let mut search_polygon: Option<Vec<[f64; 2]>> = None;
+
+    for (idx, feat) in features.iter().enumerate() {
+        let geom_type = feat
+            .pointer("/geometry/type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if geom_type != "Polygon" {
+            continue;
+        }
+        let Some(ring) = feat
+            .pointer("/geometry/coordinates/0")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        let mut pts: Vec<[f64; 2]> = ring
+            .iter()
+            .filter_map(|p| {
+                let arr = p.as_array()?;
+                Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
+            })
+            .collect();
+        if pts.len() >= 4 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        if pts.len() < 3 {
+            continue;
+        }
+
+        let props = feat.get("properties");
+        let role = props
+            .and_then(|p| p.get("role"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("keep_out")
+            .to_lowercase();
+        let label = props
+            .and_then(|p| p.get("label").or_else(|| p.get("name")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Imported Zone")
+            .to_string();
+
+        if role == "search" || role == "area_search" {
+            search_polygon = Some(pts);
+        } else {
+            let min_alt_m = props
+                .and_then(|p| p.get("min_alt_m"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let max_alt_m = props
+                .and_then(|p| p.get("max_alt_m"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(150.0);
+            let req = PublishEntityRequest {
+                id: Some(format!("nfz-geojson-{}", idx + 1)),
+                source_sensor: Some("geojson-import".into()),
+                geo_shape: Some(PublishGeoShape {
+                    kind: "KEEP_OUT".into(),
+                    label,
+                    polygon: pts,
+                    min_alt_m,
+                    max_alt_m,
+                }),
+                air_traffic: None,
+                track: None,
+            };
+            let _ = post_publish_entity(State(Arc::clone(&state)), Json(req)).await;
+            imported_nfzs += 1;
+        }
+    }
+
+    let mut launched_search = false;
+    if let Some(poly) = search_polygon {
+        let req = PolygonMissionRequest {
+            polygon: poly,
+            lane_spacing_m: 45.0,
+        };
+        let _ = post_search_mission(State(Arc::clone(&state)), Json(req)).await;
+        launched_search = true;
+    }
+
+    state.ddil.push_event(format!(
+        "GEOJSON IMPORT: {imported_nfzs} Keep-Out NFZ(s), search_launched={launched_search}"
+    ));
+    Json(serde_json::json!({
+        "ok": true,
+        "imported_nfzs": imported_nfzs,
+        "launched_search": launched_search
+    }))
+    .into_response()
+}
+
 /// Decodes standard RFC 4648 base64 without adding external crate dependencies.
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(input.len() * 3 / 4);
@@ -2005,7 +2216,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
+    let origin = GeoOrigin::new(args.origin_lat, args.origin_lon, args.origin_alt);
 
     // Provision pluggable signers/verifiers & PayloadCipher (from MissionKeyBundle or CLI suite).
     let (base_signers, verifying_keys, active_cipher) = if let Some(keys_path) = &args.keys {
@@ -2442,6 +2653,8 @@ async fn main() -> Result<()> {
         .route("/api/replay/frames", get(get_replay_frames))
         .route("/api/reports/aar", get(get_aar_report))
         .route("/api/ota/status", get(get_ota_status))
+        .route("/api/export/geojson", get(get_export_geojson))
+        .route("/api/import/geojson", post(post_import_geojson))
         .route("/api/interop/cot", get(get_cot_xml))
         .route("/api/interop/klv/{drone_id}", get(get_misb_klv))
         .route("/ws", get(ws_handler))
@@ -2558,5 +2771,47 @@ mod tests {
         assert_eq!(plan.relief_drone_id, "drone-3");
         assert_eq!(plan.mission_kind, MissionKind::TrackTarget);
         assert_eq!(plan.mission_id, "track-vehicle-1");
+    }
+
+    #[test]
+    fn geojson_export_builds_valid_rfc7946_feature_collection() {
+        let nfz = Entity {
+            id: "nfz-1".into(),
+            geo_shape: Some(GeoShape {
+                kind: GeoShapeKind::KeepOut as i32,
+                label: "Hospital Helipad".into(),
+                polygon: vec![
+                    Wgs84Position {
+                        lat_deg: 37.428,
+                        lon_deg: -122.170,
+                        ..Default::default()
+                    },
+                    Wgs84Position {
+                        lat_deg: 37.428,
+                        lon_deg: -122.168,
+                        ..Default::default()
+                    },
+                    Wgs84Position {
+                        lat_deg: 37.430,
+                        lon_deg: -122.169,
+                        ..Default::default()
+                    },
+                ],
+                min_alt_m: 0.0,
+                max_alt_m: 150.0,
+            }),
+            ..Default::default()
+        };
+        let mission = MissionAreaDto {
+            mission_id: "search-1".into(),
+            kind: "search".into(),
+            polygon: vec![[-122.171, 37.428], [-122.166, 37.428], [-122.166, 37.431]],
+        };
+        let fc = build_geojson_feature_collection(&[nfz], Some(&mission));
+        assert_eq!(fc["type"], "FeatureCollection");
+        let feats = fc["features"].as_array().expect("features array");
+        assert_eq!(feats.len(), 2);
+        assert_eq!(feats[0]["geometry"]["type"], "Polygon");
+        assert_eq!(feats[1]["properties"]["role"], "keep_out");
     }
 }

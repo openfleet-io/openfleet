@@ -21,6 +21,7 @@ ed25519-dalek.workspace = true
 fleet-common.workspace = true
 fleet-mock-sim.workspace = true
 fleet-net-chaos.workspace = true
+fleet-ota.workspace = true
 fleet-proto.workspace = true
 mavlink.workspace = true
 mcap.workspace = true

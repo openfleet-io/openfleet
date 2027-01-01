@@ -38,7 +38,7 @@ jobs:
           python3 -m unittest discover -s sdk/python -v
           python3 -m unittest discover -s perception -v
       - name: Build release binaries
-        run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen
+        run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen --bin fleet-ota-cli
 
   arm64-edge-build:
     name: ARM64 Companion Edge Binary (Jetson / RPi5)
@@ -56,7 +56,7 @@ jobs:
       - name: Cross-compile fleet-edge-agent for aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target aarch64-unknown-linux-gnu --bin fleet-edge-agent
+        run: cargo build --release --target aarch64-unknown-linux-gnu --bin fleet-edge-agent --bin fleet-ota-cli
 
   web-build:
     name: C2 Web UI TypeCheck & Build

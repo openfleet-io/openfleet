@@ -6,9 +6,15 @@ license.workspace = true
 description = "Signed air-gapped A/B OTA update manifest verifier and atomic rollback slot manager for OpenFleet companion computers"
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
+
+[[bin]]
+name = "fleet-ota-cli"
+path = "src/bin/fleet_ota_cli.rs"

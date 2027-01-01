@@ -1041,6 +1041,7 @@ dependencies = [
  "fleet-common",
  "fleet-mock-sim",
  "fleet-net-chaos",
+ "fleet-ota",
  "fleet-proto",
  "mavlink",
  "mcap",
@@ -1080,6 +1081,8 @@ dependencies = [
 name = "fleet-ota"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "clap",
  "ed25519-dalek",
  "hex",
  "serde",
