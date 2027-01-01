@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeftRight,
   BatteryCharging,
+  Compass,
   Crosshair,
   Download,
   Eye,
@@ -33,6 +34,7 @@ import {
   ZapOff,
 } from 'lucide-react';
 import DesktopProfileModal from './components/DesktopProfileModal';
+import ScenariosModal from './components/ScenariosModal';
 import SensorFeedModal from './components/SensorFeedModal';
 import TacticalMap, { BasemapMode } from './TacticalMap';
 import { DesktopStatus, desktopInvoke, isDesktopRuntime } from './desktop';
@@ -122,6 +124,7 @@ export default function App() {
   const [desktopReady, setDesktopReady] = useState<boolean>(() => !isDesktopRuntime());
   const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
   const [desktopModalOpen, setDesktopModalOpen] = useState(false);
+  const [scenariosModalOpen, setScenariosModalOpen] = useState(false);
   const [basemapMode, setBasemapMode] = useState<BasemapMode>('satellite');
   const [pmtilesUrl, setPmtilesUrl] = useState<string | null>(null);
   const [pmtilesFile, setPmtilesFile] = useState<string | null>(null);
@@ -1023,6 +1026,14 @@ export default function App() {
             <Play size={14} /> QUICK LAUNCH: DEMO ISR SECTOR
           </button>
 
+          <button
+            className="btn btn-secondary full-width"
+            onClick={() => setScenariosModalOpen(true)}
+            title="Switch live simulation scenario profile (fleet, weather, NFZs, EW/DAA chaos)"
+          >
+            <Compass size={14} /> SCENARIOS ({(snapshot?.active_scenario ?? 'isr-baseline').toUpperCase()})
+          </button>
+
           <div className="draw-row">
             <button
               className="btn btn-secondary"
@@ -1390,6 +1401,21 @@ export default function App() {
             setTrails({});
             setSnapshot(null);
             notify(`Connected to ${next.api_base} (${next.profile.mode.toUpperCase()})`);
+          }}
+        />
+      )}
+
+      {scenariosModalOpen && (
+        <ScenariosModal
+          apiUrl={apiUrl}
+          activeScenarioId={snapshot?.active_scenario ?? 'isr-baseline'}
+          onClose={() => setScenariosModalOpen(false)}
+          onActivated={(sc) => {
+            setTrails({});
+            setDrawMode('none');
+            setDraftPolygon([]);
+            setCopilotProposal(null);
+            notify(`Scenario launched: ${sc.name} (${sc.vehicles.length} assets)`);
           }}
         />
       )}

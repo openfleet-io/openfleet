@@ -1,5 +1,6 @@
 mod aar;
 mod copilot_llm;
+mod scenarios;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -148,8 +149,10 @@ struct AppState {
     copilot_llm_url: Option<String>,
     copilot_llm_model: String,
     pmtiles_path: Option<PathBuf>,
+    active_scenario: Mutex<String>,
     swarm_stress_count: Mutex<usize>,
     multi_domain_active: Mutex<bool>,
+    base_sim_agents: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     spawned_agents: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
@@ -173,6 +176,7 @@ struct StateSnapshot {
     base_id: String,
     lease_epoch: u64,
     origin: [f64; 2],
+    active_scenario: String,
     entities: Vec<Entity>,
     active_mission: Option<MissionAreaDto>,
     chaos: ChaosConfig,
@@ -309,8 +313,22 @@ impl AppState {
     /// Spawns a real, full-physics autonomous `LiveEdgeAgent` for any configurable vehicle type
     /// (`multirotor`, `vtol`, `fixed_wing`, `ground`, `maritime`).
     fn spawn_sim_vehicle(&self, spec: &SimVehicleSpec, track_for_cleanup: bool) {
+        self.spawn_sim_vehicle_with_env(spec, None, track_for_cleanup);
+    }
+
+    fn spawn_sim_vehicle_with_env(
+        &self,
+        spec: &SimVehicleSpec,
+        env_override: Option<(f64, f64, f64)>,
+        track_for_cleanup: bool,
+    ) {
         let id = spec.id.clone();
-        let cfg = MockDroneConfig::from_spec(spec, self.origin);
+        let mut cfg = MockDroneConfig::from_spec(spec, self.origin);
+        if let Some((wind_e, wind_n, temp_c)) = env_override {
+            cfg.wind_east_mps = wind_e;
+            cfg.wind_north_mps = wind_n;
+            cfg.ambient_temp_c = temp_c;
+        }
         let alt = spec.resolved_default_alt_m();
         let max_alt = if cfg.is_surface() {
             20.0
@@ -339,10 +357,47 @@ impl AppState {
                 warn!(drone = %log_id, %err, "LiveEdgeAgent exited");
             }
         });
-        if track_for_cleanup {
-            let mut map = self.spawned_agents.lock().unwrap();
-            if let Some(old) = map.insert(id, handle) {
-                old.abort();
+        let target_map = if track_for_cleanup {
+            &self.spawned_agents
+        } else {
+            &self.base_sim_agents
+        };
+        let mut map = target_map.lock().unwrap();
+        if let Some(old) = map.insert(id, handle) {
+            old.abort();
+        }
+    }
+
+    fn clear_all_sim_agents(&self) {
+        let mut all_ids = Vec::new();
+        {
+            let mut base = self.base_sim_agents.lock().unwrap();
+            for (id, h) in base.drain() {
+                h.abort();
+                all_ids.push(id);
+            }
+        }
+        {
+            let mut extra = self.spawned_agents.lock().unwrap();
+            for (id, h) in extra.drain() {
+                h.abort();
+                all_ids.push(id);
+            }
+        }
+        {
+            let mut st = self.store.lock().unwrap();
+            for id in &all_ids {
+                if let Some(mut ent) = st.get(id).cloned() {
+                    ent.updated_hlc_ms = ent.updated_hlc_ms.max(now_unix_ms()) + 1;
+                    ent.expires_at_ms = 1;
+                    st.merge(ent);
+                }
+            }
+            st.prune_expired(now_unix_ms());
+        }
+        if let Ok(mut pos) = self.ddil.live_positions.write() {
+            for id in &all_ids {
+                pos.remove(id);
             }
         }
     }
@@ -464,6 +519,7 @@ impl AppState {
             base_id: self.active_base_id.lock().unwrap().clone(),
             lease_epoch: *self.lease_epoch.lock().unwrap(),
             origin: [self.origin.lon_deg, self.origin.lat_deg],
+            active_scenario: self.active_scenario.lock().unwrap().clone(),
             entities,
             active_mission: self.active_polygon.lock().unwrap().clone(),
             chaos: self.ddil.chaos.read().unwrap().clone(),
@@ -2282,8 +2338,7 @@ fn find_relief_handoff_candidate(
 }
 
 /// Spawns a live moving crewed helicopter (`MEDEVAC-1`) flying across the mission sector to
-/// demonstrate real-time FAA Part 108 cooperative ADS-B Detect-and-Avoid (DAA) right-of-way yielding.
-async fn post_chaos_adsb_intruder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+fn spawn_adsb_medevac_intruder(state: &Arc<AppState>) {
     let intruder_id = "adsb-medevac1".to_string();
     let callsign = "MEDEVAC-1".to_string();
     let icao_hex = "A1B2C3".to_string();
@@ -2291,7 +2346,7 @@ async fn post_chaos_adsb_intruder(State(state): State<Arc<AppState>>) -> impl In
         "ADS-B INTRUDER: Manned helicopter MEDEVAC-1 entering sector at 55m (FAA Part 108 DAA active)",
     );
 
-    let bg = Arc::clone(&state);
+    let bg = Arc::clone(state);
     tokio::spawn(async move {
         let mut east_m = -280.0;
         let north_m = 155.0;
@@ -2353,6 +2408,11 @@ async fn post_chaos_adsb_intruder(State(state): State<Arc<AppState>>) -> impl In
         bg.ddil
             .push_event("ADS-B CLEAR: Manned helicopter MEDEVAC-1 exited sector airspace");
     });
+}
+
+/// demonstrate real-time FAA Part 108 cooperative ADS-B Detect-and-Avoid (DAA) right-of-way yielding.
+async fn post_chaos_adsb_intruder(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    spawn_adsb_medevac_intruder(&state);
 
     Json(serde_json::json!({
         "ok": true,
@@ -2397,6 +2457,209 @@ async fn get_misb_klv(
         "platform_heading_deg": pkt.platform_heading_deg,
         "frame_center_lat_deg": pkt.frame_center_lat_deg,
         "frame_center_lon_deg": pkt.frame_center_lon_deg
+    }))
+    .into_response()
+}
+
+async fn get_scenarios() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "scenarios": crate::scenarios::builtin_scenarios(),
+    }))
+}
+
+async fn post_activate_scenario(
+    State(state): State<Arc<AppState>>,
+    Path(scenario_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(scenario) = crate::scenarios::find_scenario(&scenario_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unknown scenario profile '{scenario_id}'"),
+        )
+            .into_response();
+    };
+
+    // 1. Stop all currently running simulated vehicles and clear transient mission state.
+    state.clear_all_sim_agents();
+    {
+        let mut chaos = state.ddil.chaos.write().unwrap();
+        chaos.cellular_enabled = scenario.cellular_enabled;
+        chaos.gps_jamming_enabled = scenario.gps_jamming_enabled;
+        chaos.killed_drones.clear();
+        chaos.cellular_dead_zones.clear();
+    }
+    state.ddil.revoked_drones.write().unwrap().clear();
+    state.ddil.keep_out_zones.write().unwrap().clear();
+    state.ddil.air_traffic.write().unwrap().clear();
+    state.ddil.mission_bundles.lock().unwrap().clear();
+    *state.active_polygon.lock().unwrap() = None;
+    *state.swarm_stress_count.lock().unwrap() = 0;
+    *state.multi_domain_active.lock().unwrap() = scenario.id == "contested-ew";
+    *state.active_scenario.lock().unwrap() = scenario.id.clone();
+
+    // Tombstone previous shapes, swarm stress agents, tracks, and intruders cleanly.
+    {
+        let mut st = state.store.lock().unwrap();
+        let all_ids: Vec<String> = st.all().into_iter().map(|e| e.id.clone()).collect();
+        for id in all_ids {
+            if let Some(mut ent) = st.get(&id).cloned() {
+                ent.updated_hlc_ms = ent.updated_hlc_ms.max(now_unix_ms()) + 1;
+                ent.expires_at_ms = 1;
+                st.merge(ent);
+            }
+        }
+        st.prune_expired(now_unix_ms());
+    }
+
+    // 2. Spawn the scenario's configurable multi-domain fleet with custom wind/temperature physics.
+    let env_override = Some((
+        scenario.wind_east_mps,
+        scenario.wind_north_mps,
+        scenario.ambient_temp_c,
+    ));
+    for spec in &scenario.vehicles {
+        state.spawn_sim_vehicle_with_env(spec, env_override, false);
+    }
+
+    // 3. Seed scenario Keep-Out No-Fly Zones directly into SafetyEnergyGuards and EntityStore.
+    let now = now_unix_ms();
+    for (idx, nfz) in scenario.keep_out_zones.iter().enumerate() {
+        let polygon_wgs: Vec<Wgs84Position> = nfz
+            .polygon_enu
+            .iter()
+            .map(|&[e, n]| {
+                state.origin.enu_to_wgs84(&LocalEnuPosition {
+                    east_m: e,
+                    north_m: n,
+                    up_m: 0.0,
+                })
+            })
+            .collect();
+        let id = format!("nfz-{}-{}", scenario.id, idx + 1);
+        state
+            .ddil
+            .keep_out_zones
+            .write()
+            .unwrap()
+            .push(KeepOutZone {
+                id: id.clone(),
+                label: nfz.label.clone(),
+                polygon_enu: nfz.polygon_enu.iter().map(|&[e, n]| (e, n)).collect(),
+                min_alt_m: nfz.min_alt_m,
+                max_alt_m: nfz.max_alt_m,
+            });
+        let ent = Entity {
+            id: id.clone(),
+            updated_hlc_ms: now,
+            updated_hlc_counter: 1,
+            origin_node_id: "scenario-engine".into(),
+            expires_at_ms: now + 3_600_000,
+            geo_shape: Some(GeoShape {
+                kind: GeoShapeKind::KeepOut as i32,
+                label: nfz.label.clone(),
+                polygon: polygon_wgs,
+                min_alt_m: nfz.min_alt_m,
+                max_alt_m: nfz.max_alt_m,
+            }),
+            ..Default::default()
+        };
+        let topic = entity_topic(&id);
+        if let Ok(wire) = state
+            .ddil
+            .cipher
+            .encrypt(topic.as_bytes(), &ent.encode_to_vec())
+        {
+            let _ = state.session.put(&topic, wire).await;
+        }
+        state.store.lock().unwrap().merge(ent);
+    }
+
+    // Wait briefly so freshly spawned LiveEdgeAgents register capabilities & initial pose.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 4. Optional manned helicopter ADS-B intruder (Urban BVLOS / FAA Part 108 DAA).
+    if scenario.spawn_adsb_intruder {
+        spawn_adsb_medevac_intruder(&state);
+    }
+
+    // 5. Auto-launch scenario Search Sector across the freshly spawned fleet.
+    let mut assigned_drones = 0usize;
+    if scenario.auto_launch_search && scenario.search_sector_enu.len() >= 3 {
+        let poly_wgs: Vec<Wgs84Position> = scenario
+            .search_sector_enu
+            .iter()
+            .map(|&[e, n]| {
+                state.origin.enu_to_wgs84(&LocalEnuPosition {
+                    east_m: e,
+                    north_m: n,
+                    up_m: 0.0,
+                })
+            })
+            .collect();
+        let poly_lonlat: Vec<[f64; 2]> = poly_wgs.iter().map(|p| [p.lon_deg, p.lat_deg]).collect();
+        let fleet = state.available_drones();
+        if !fleet.is_empty() {
+            let mission_id = format!("scn-{}", scenario.id);
+            let assignments = plan_area_search(
+                &mission_id,
+                state.origin,
+                &poly_wgs,
+                &fleet,
+                45.0,
+                35.0,
+                10.0,
+            );
+            {
+                let mut bundles = state.ddil.mission_bundles.lock().unwrap();
+                bundles.clear();
+                let mut lane_id = 0usize;
+                for a in &assignments {
+                    for pair in a.task.waypoints.chunks(2) {
+                        bundles.push(SearchBundle {
+                            lane_id,
+                            waypoints: pair.to_vec(),
+                            completed: false,
+                            owner_drone_id: Some(a.drone_id.clone()),
+                        });
+                        lane_id += 1;
+                    }
+                }
+            }
+            *state.active_polygon.lock().unwrap() = Some(MissionAreaDto {
+                mission_id: mission_id.clone(),
+                kind: "AREA_SEARCH".into(),
+                polygon: poly_lonlat,
+            });
+            assigned_drones = assignments.len();
+            for a in &assignments {
+                let payload = CommandPayload {
+                    command: Some(Command::AssignMission(AssignMissionCommand {
+                        task: Some(a.task.clone()),
+                    })),
+                };
+                let _ = state.send_signed_command(&a.drone_id, payload).await;
+            }
+        }
+    }
+
+    let wind_speed = scenario.wind_east_mps.hypot(scenario.wind_north_mps);
+    state.ddil.push_event(format!(
+        "SCENARIO ACTIVE: {} ({} assets, wind {:.1} m/s, {:.0}C, {} NFZ)",
+        scenario.name,
+        scenario.vehicles.len(),
+        wind_speed,
+        scenario.ambient_temp_c,
+        scenario.keep_out_zones.len()
+    ));
+    state.broadcast_now();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "scenario_id": scenario.id,
+        "name": scenario.name,
+        "vehicles": scenario.vehicles.len(),
+        "assigned_drones": assigned_drones,
+        "keep_out_zones": scenario.keep_out_zones.len(),
     }))
     .into_response()
 }
@@ -2961,8 +3224,10 @@ async fn main() -> Result<()> {
         copilot_llm_url: args.copilot_llm_url.clone(),
         copilot_llm_model: args.copilot_llm_model.clone(),
         pmtiles_path: args.pmtiles.clone(),
+        active_scenario: Mutex::new("isr-baseline".into()),
         swarm_stress_count: Mutex::new(0),
         multi_domain_active: Mutex::new(false),
+        base_sim_agents: Mutex::new(HashMap::new()),
         spawned_agents: Mutex::new(HashMap::new()),
     });
 
@@ -3238,6 +3503,8 @@ async fn main() -> Result<()> {
         )
         .route("/api/fleet/deploy-relay", post(post_deploy_relay))
         .route("/api/fleet/presets", get(get_fleet_presets))
+        .route("/api/scenarios", get(get_scenarios))
+        .route("/api/scenarios/{id}", post(post_activate_scenario))
         .route("/api/fleet/spawn", post(post_spawn_vehicle))
         .route("/api/fleet/spawn/{id}", delete(delete_spawned_vehicle))
         .route("/api/bases/handoff", post(post_lease_handoff))

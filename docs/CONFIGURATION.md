@@ -148,6 +148,8 @@ Pass any custom JSON manifest to `fleet-c2-gateway --fleet-config <path.json>` o
 | Endpoint | Method | Configurable Runtime Behavior |
 | :--- | :--- | :--- |
 | `/api/fleet/presets` | `GET` | List built-in multi-type fleet presets and supported vehicle kinds |
+| `/api/scenarios` | `GET` | List 5 built-in 1-click simulation Scenario Profiles (`isr-baseline`, `contested-ew`, `urban-bvlos`, `wildfire-sar`, `maritime-coastal`) |
+| `/api/scenarios/{id}` | `POST` | Live-switch active fleet, wind/temperature physics, Keep-Out NFZs, EW/DAA chaos, and search sector without restarting |
 | `/api/fleet/spawn` | `POST` | Dynamically spawn a live autonomous vehicle from a `SimVehicleSpec` JSON payload |
 | `/api/fleet/spawn/{id}` | `DELETE` | Stop and despawn a dynamically spawned vehicle |
 | `/api/chaos/cellular` | `POST` | Toggle global cellular blackout (`{"enabled": false}`) |

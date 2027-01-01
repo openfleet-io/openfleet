@@ -173,6 +173,7 @@ export interface StateSnapshot {
   base_id: string;
   lease_epoch: number;
   origin: [number, number];
+  active_scenario?: string;
   entities: Entity[];
   active_mission?: MissionAreaDto | null;
   chaos?: ChaosConfig;
