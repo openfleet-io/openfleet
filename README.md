@@ -9,9 +9,9 @@
 
 OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) platform that turns off-the-shelf PX4/ArduPilot drones into coordinated multi-aircraft fleets capable of operating **with cellular, without cellular (DDIL RF mesh + airborne relay), and under simulated GPS jamming**.
 
-![OpenFleet Live Tactical C2 Console](docs/assets/c2_live_console.png)
+![OpenFleet Live Tactical C2 Demo](docs/assets/openfleet_demo.gif)
 
-*Live OpenFleet C2 Console coordinating 4 autonomous drones with deconflicted altitude lanes, multi-drone fused ISR tracks with provenance lineage, a dynamic crimson Keep-Out No-Fly Zone synced straight into every aircraft's SafetyGuard, external ADS-B air-traffic awareness, and an offline AI Mission Copilot.*
+*Uncut 8-beat OpenFleet v0.7 walkthrough: Quick Launch ISR Sector -> Cellular Blackout & 88m Airborne Comms Relay -> Live Keep-Out No-Fly Zone & Detour -> Manned Helicopter ADS-B DAA Yielding -> Multi-Domain Fleet (Fixed-Wing, VTOL, UGV, USV) & 3-Drone RF Jammer TDOA -> Live EO/IR Gimbal HUD + MISB ST 0601.19 KLV -> 50-UAS Swarm Scale Mode -> MCAP Mission Replay. Full HD 90-second MP4 available in the [v0.7.0 Release Assets](https://github.com/mickeyvn/openfleet/releases/tag/v0.7.0).*
 
 ---
 
