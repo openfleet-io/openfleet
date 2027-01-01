@@ -62,10 +62,7 @@ pub struct MeshTopology {
     pub nodes: HashMap<String, NodeConnectivity>,
 }
 
-/// Evaluates multi-bearer DDIL connectivity across Base Station + Drone Fleet:
-/// 1. Direct Cellular if `cellular_enabled` AND outside all `cellular_dead_zones`.
-/// 2. Local RF Mesh graph (including altitude-extended range for Airborne Relays & Pop-Up bursts).
-/// 3. BFS from Base Station across RF mesh to detect 1-hop and multi-hop relay paths.
+/// Evaluates multi-bearer DDIL connectivity across a single Base Station + Drone Fleet.
 pub fn compute_mesh_topology(
     origin: GeoOrigin,
     base_id: &str,
@@ -73,8 +70,27 @@ pub fn compute_mesh_topology(
     drone_positions: &HashMap<String, LocalEnuPosition>,
     cfg: &ChaosConfig,
 ) -> MeshTopology {
+    compute_multi_station_mesh_topology(
+        origin,
+        &[(base_id.to_string(), *base_enu)],
+        drone_positions,
+        cfg,
+    )
+}
+
+/// Evaluates multi-bearer DDIL connectivity across N distributed Ground Control Stations + Drone Fleet:
+/// 1. Direct Cellular if `cellular_enabled` AND outside all `cellular_dead_zones`.
+/// 2. Local RF Mesh graph (including altitude-extended range for Airborne Relays & Pop-Up bursts).
+/// 3. Multi-source BFS from ALL online Ground Stations so aircraft seamlessly roam across RF bubbles.
+pub fn compute_multi_station_mesh_topology(
+    origin: GeoOrigin,
+    stations: &[(String, LocalEnuPosition)],
+    drone_positions: &HashMap<String, LocalEnuPosition>,
+    cfg: &ChaosConfig,
+) -> MeshTopology {
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     let mut edges: Vec<MeshEdge> = Vec::new();
+    let station_ids: HashSet<&str> = stations.iter().map(|(id, _)| id.as_str()).collect();
 
     let dead_zones_enu: Vec<Vec<(f64, f64)>> = cfg
         .cellular_dead_zones
@@ -112,25 +128,27 @@ pub fn compute_mesh_topology(
         cfg.rf_range_m + alt_bonus
     };
 
-    // Build RF links between Base and Drones.
-    for id in &alive_ids {
-        let pos = &drone_positions[id];
-        let dist = enu_horizontal_distance_m(base_enu, pos);
-        if dist <= effective_rf_range(base_enu, pos) {
-            adj.entry(base_id.to_string()).or_default().push(id.clone());
-            adj.entry(id.clone()).or_default().push(base_id.to_string());
-            let kind = if pos.up_m >= 75.0 {
-                "AIRBORNE_RELAY"
-            } else {
-                "RF_MESH"
-            };
-            edges.push(MeshEdge {
-                from_id: base_id.to_string(),
-                to_id: id.clone(),
-                from_pos: to_lonlatalt(base_enu),
-                to_pos: to_lonlatalt(pos),
-                kind: kind.into(),
-            });
+    // Build RF links between every active Ground Station and reachable Drones.
+    for (station_id, base_enu) in stations {
+        for id in &alive_ids {
+            let pos = &drone_positions[id];
+            let dist = enu_horizontal_distance_m(base_enu, pos);
+            if dist <= effective_rf_range(base_enu, pos) {
+                adj.entry(station_id.clone()).or_default().push(id.clone());
+                adj.entry(id.clone()).or_default().push(station_id.clone());
+                let kind = if pos.up_m >= 75.0 {
+                    "AIRBORNE_RELAY"
+                } else {
+                    "RF_MESH"
+                };
+                edges.push(MeshEdge {
+                    from_id: station_id.clone(),
+                    to_id: id.clone(),
+                    from_pos: to_lonlatalt(base_enu),
+                    to_pos: to_lonlatalt(pos),
+                    kind: kind.into(),
+                });
+            }
         }
     }
 
@@ -161,11 +179,13 @@ pub fn compute_mesh_topology(
         }
     }
 
-    // BFS from Base Station to compute RF hop counts.
+    // Multi-source BFS from ALL online Ground Stations to compute minimum RF hop counts.
     let mut rf_hops: HashMap<String, u32> = HashMap::new();
     let mut queue = VecDeque::new();
-    rf_hops.insert(base_id.to_string(), 0);
-    queue.push_back(base_id.to_string());
+    for (station_id, _) in stations {
+        rf_hops.insert(station_id.clone(), 0);
+        queue.push_back(station_id.clone());
+    }
     while let Some(curr) = queue.pop_front() {
         let hops = rf_hops[&curr];
         if let Some(neighbors) = adj.get(&curr) {
@@ -204,7 +224,7 @@ pub fn compute_mesh_topology(
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| p != base_id)
+            .filter(|p| !station_ids.contains(p.as_str()))
             .collect();
 
         let (bearer, can_reach_base, hop_count, rtt_ms) = if has_cell {
@@ -239,6 +259,52 @@ pub fn compute_mesh_topology(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drone_roams_seamlessly_into_second_station_rf_bubble_during_blackout() {
+        let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
+        let stations = vec![
+            (
+                "base-alpha".to_string(),
+                LocalEnuPosition {
+                    east_m: 0.0,
+                    north_m: 0.0,
+                    up_m: 0.0,
+                },
+            ),
+            (
+                "base-bravo".to_string(),
+                LocalEnuPosition {
+                    east_m: 320.0,
+                    north_m: 200.0,
+                    up_m: 0.0,
+                },
+            ),
+        ];
+        let mut drones = HashMap::new();
+        // Far from base-alpha (~390m > 200m RF range), but only ~36m from base-bravo!
+        drones.insert(
+            "drone-roamer".into(),
+            LocalEnuPosition {
+                east_m: 340.0,
+                north_m: 230.0,
+                up_m: 35.0,
+            },
+        );
+        let cfg = ChaosConfig {
+            cellular_enabled: false,
+            ..Default::default()
+        };
+        let topo = compute_multi_station_mesh_topology(origin, &stations, &drones, &cfg);
+        let node = &topo.nodes["drone-roamer"];
+        assert!(node.can_reach_base, "drone must reach mesh via base-bravo");
+        assert_eq!(node.hop_count, 1);
+        assert_eq!(node.bearer, LinkBearer::RfMesh as i32);
+        assert!(topo
+            .edges
+            .iter()
+            .any(|e| e.from_id == "base-bravo" && e.to_id == "drone-roamer"));
+    }
 
     #[test]
     fn airborne_relay_bridges_disconnected_drone_during_cellular_blackout() {

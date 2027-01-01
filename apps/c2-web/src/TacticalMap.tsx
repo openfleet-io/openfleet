@@ -3,13 +3,14 @@ import maplibregl from 'maplibre-gl';
 import { PMTiles, Protocol, TileType } from 'pmtiles';
 import { MapboxOverlay } from '@deck.gl/mapbox';
 import { PathLayer, PolygonLayer, ScatterplotLayer, TextLayer } from '@deck.gl/layers';
-import { Entity, FLIGHT_MODE_LABELS, MeshTopology, MissionAreaDto } from './types';
+import { Entity, FLIGHT_MODE_LABELS, MeshTopology, MissionAreaDto, StationPresence } from './types';
 
 export type BasemapMode = 'satellite' | 'offline_grid' | 'pmtiles';
 
 interface TacticalMapProps {
   origin: [number, number];
   baseId: string;
+  stations?: StationPresence[];
   basemapMode: BasemapMode;
   pmtilesUrl?: string | null;
   drones: Entity[];
@@ -207,6 +208,7 @@ function droneColor(mode: number, killed: boolean, disconnected: boolean): [numb
 export default function TacticalMap({
   origin,
   baseId,
+  stations,
   basemapMode,
   pmtilesUrl,
   drones,
@@ -235,8 +237,8 @@ export default function TacticalMap({
     onMapClickRef.current = onMapClick;
   }, [onMapClick]);
 
-  // Offline-safe tactical 100m grid + Base Station RF direct range ring.
-  const { gridLines, rfRing } = useMemo(() => {
+  // Offline-safe tactical 100m grid + per-station RF direct range rings.
+  const { gridLines, rfRings, stationMarkers } = useMemo(() => {
     const [lon0, lat0] = origin;
     const mPerDegLat = 111_320;
     const mPerDegLon = 111_320 * Math.cos((lat0 * Math.PI) / 180);
@@ -257,16 +259,49 @@ export default function TacticalMap({
         ],
       });
     }
-    const ring: [number, number][] = [];
-    for (let i = 0; i <= 64; i++) {
-      const a = (i / 64) * Math.PI * 2;
-      ring.push([
-        lon0 + (rfRangeM * Math.cos(a)) / mPerDegLon,
-        lat0 + (rfRangeM * Math.sin(a)) / mPerDegLat,
-      ]);
-    }
-    return { gridLines: lines, rfRing: [{ path: ring }] };
-  }, [origin, rfRangeM]);
+
+    const effectiveStations =
+      stations && stations.length > 0
+        ? stations
+        : [
+            {
+              station_id: baseId,
+              label: baseId.toUpperCase(),
+              role: 'PRIMARY',
+              lease_epoch: 1,
+              pos_wgs: [lon0, lat0, 0] as [number, number, number],
+              pos_enu: [0, 0, 0] as [number, number, number],
+              rf_range_m: rfRangeM,
+              last_seen_ms: 0,
+            },
+          ];
+
+    const rings = effectiveStations.map((st) => {
+      const [sLon, sLat] = st.pos_wgs;
+      const sMPerDegLon = 111_320 * Math.cos((sLat * Math.PI) / 180);
+      const radius = st.rf_range_m > 0 ? st.rf_range_m : rfRangeM;
+      const ring: [number, number][] = [];
+      for (let i = 0; i <= 64; i++) {
+        const a = (i / 64) * Math.PI * 2;
+        ring.push([
+          sLon + (radius * Math.cos(a)) / sMPerDegLon,
+          sLat + (radius * Math.sin(a)) / mPerDegLat,
+        ]);
+      }
+      return { path: ring, primary: st.role === 'PRIMARY' || st.station_id === baseId };
+    });
+
+    const markers = effectiveStations.map((st) => {
+      const primary = st.station_id === baseId || st.role === 'PRIMARY';
+      return {
+        pos: [st.pos_wgs[0], st.pos_wgs[1], 3] as [number, number, number],
+        label: `${st.label}${effectiveStations.length > 1 ? (primary ? ' · CMD' : ' · OBS') : ''}`,
+        primary,
+      };
+    });
+
+    return { gridLines: lines, rfRings: rings, stationMarkers: markers };
+  }, [origin, rfRangeM, stations, baseId]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -472,9 +507,10 @@ export default function TacticalMap({
       }),
       new PathLayer({
         id: 'base-rf-ring',
-        data: rfRing,
+        data: rfRings,
         getPath: (d: { path: [number, number][] }) => d.path,
-        getColor: [16, 185, 129, 110],
+        getColor: (d: { primary: boolean }) =>
+          d.primary ? [16, 185, 129, 125] : [56, 189, 248, 110],
         getWidth: 1.5,
         widthUnits: 'pixels',
       }),
@@ -489,9 +525,10 @@ export default function TacticalMap({
       }),
       new ScatterplotLayer({
         id: 'base-station',
-        data: [{ pos: [origin[0], origin[1], 3] as [number, number, number], label: baseId.toUpperCase() }],
+        data: stationMarkers,
         getPosition: (d: { pos: [number, number, number] }) => d.pos,
-        getFillColor: [16, 185, 129, 255],
+        getFillColor: (d: { primary: boolean }) =>
+          d.primary ? [16, 185, 129, 255] : [56, 189, 248, 255],
         getLineColor: [255, 255, 255, 255],
         getLineWidth: 2,
         lineWidthUnits: 'pixels',
@@ -502,10 +539,11 @@ export default function TacticalMap({
       }),
       new TextLayer({
         id: 'base-label',
-        data: [{ pos: [origin[0], origin[1], 3] as [number, number, number], label: baseId.toUpperCase() }],
+        data: stationMarkers,
         getPosition: (d: { pos: [number, number, number] }) => d.pos,
         getText: (d: { label: string }) => d.label,
-        getColor: [110, 231, 183, 255],
+        getColor: (d: { primary: boolean }) =>
+          d.primary ? [110, 231, 183, 255] : [125, 211, 252, 255],
         getSize: 11,
         getPixelOffset: [0, 20],
         background: true,
@@ -706,9 +744,8 @@ export default function TacticalMap({
     drawMode,
     selectedDroneId,
     gridLines,
-    rfRing,
-    origin,
-    baseId,
+    rfRings,
+    stationMarkers,
     onSelectDrone,
   ]);
 

@@ -17,5 +17,6 @@ pub mod geo;
 pub mod hlc;
 pub mod planner;
 pub mod security;
+pub mod station;
 pub mod store;
 pub mod topics;

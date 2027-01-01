@@ -8,7 +8,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Pure_Rust-orange.svg)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/Tests-49_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-51_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![Protocol](https://img.shields.io/badge/Transport-Eclipse_Zenoh_%2B_Protobuf_v3-purple.svg)](proto/fleet-proto/proto/fleet/v1/entity.proto)
 
 OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) platform that turns off-the-shelf PX4/ArduPilot drones into coordinated multi-aircraft fleets capable of operating **with cellular, without cellular (DDIL RF mesh + airborne relay), and under simulated GPS jamming**.

@@ -169,11 +169,25 @@ export interface SecurityStatusDto {
   revoked_drones: string[];
 }
 
+export interface StationPresence {
+  station_id: string;
+  label: string;
+  role: string; // "PRIMARY" | "OBSERVER"
+  lease_epoch: number;
+  pos_wgs: [number, number, number];
+  pos_enu: [number, number, number];
+  rf_range_m: number;
+  last_seen_ms: number;
+}
+
 export interface StateSnapshot {
   base_id: string;
+  local_station_id?: string;
+  observer_mode?: boolean;
   lease_epoch: number;
   origin: [number, number];
   active_scenario?: string;
+  stations?: StationPresence[];
   entities: Entity[];
   active_mission?: MissionAreaDto | null;
   chaos?: ChaosConfig;

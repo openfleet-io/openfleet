@@ -27,6 +27,10 @@ cargo run --release --bin fleet-c2-gateway -- [OPTIONS]
 | `--origin-alt <M>` | - | `30.0` | Shared mission `GeoOrigin` AMSL altitude (meters) |
 | `--web-dir <DIR>` | - | *(none)* | Serve built React C2 UI (`apps/c2-web/dist`) directly on `/` (single-origin production mode) |
 | `--pmtiles <PATH>` | `OPENFLEET_PMTILES_PATH` | *(none)* | Serve a local `.pmtiles` vector or raster map archive over HTTP Byte-Range (`/api/map/tiles.pmtiles`) for 100% air-gapped offline maps |
+| `--station-label <STR>` | - | *(auto)* | Human-readable Ground Control Station label broadcast over Zenoh (`fleet/v1/stations/{id}`) |
+| `--station-east <M>` | - | `0.0` | This station's East offset (m) from `GeoOrigin` for multi-station RF roaming |
+| `--station-north <M>` | - | `0.0` | This station's North offset (m) from `GeoOrigin` for multi-station RF roaming |
+| `--start-as-observer` | - | `false` | Join an existing multi-station mesh in Read-Only Observer mode until claiming command authority |
 | `--copilot-llm-url <URL>` | `OPENFLEET_COPILOT_LLM_URL` | *(none)* | Optional local OpenAI-compatible chat-completions URL (e.g. Ollama `http://127.0.0.1:11434/v1/chat/completions`) |
 | `--copilot-llm-model <NAME>` | `OPENFLEET_COPILOT_LLM_MODEL` | `qwen2.5:7b-instruct` | Model identifier sent to `--copilot-llm-url` (falls back automatically to deterministic offline engine on timeout) |
 
@@ -156,7 +160,10 @@ Pass any custom JSON manifest to `fleet-c2-gateway --fleet-config <path.json>` o
 | `/api/chaos/gps-jamming` | `POST` | Toggle simulated GNSS jamming / VIO->TRN failover (`{"enabled": true}`) |
 | `/api/chaos/adsb-intruder` | `POST` | Spawn live moving manned helicopter (`MEDEVAC-1`) to exercise FAA Part 108 DAA |
 | `/api/chaos/swarm-stress` | `POST` | Set live swarm scale count (`{"count": 0..100}`) |
-| `/api/bases/handoff` | `POST` | Transfer monotonic Ed25519 Authority Lease (`{"target_base_id": "base-bravo"}`) |
+| `/api/bases/handoff` | `POST` | Transfer monotonic Ed25519 Authority Lease over Zenoh (`{"target_base_id": "base-bravo"}`); fences local station to Observer when handing off to a remote peer |
+| `/api/stations` | `GET` | List all discovered distributed Ground Control Stations, active lease holder, epoch, and Observer fencing status |
+| `/api/stations/claim` | `POST` | Sign and broadcast a higher-epoch Ed25519 `AuthorityLease` to claim Primary Command on this station |
+| `/api/stations/spawn-peer` | `POST` | Toggle a forward ground station (`base-bravo` at `+250m E, +200m N`) for single-host multi-station RF roaming demos |
 | `/api/security/revoke/{id}` | `POST` | Cryptographically revoke or re-admit any vehicle mid-mission |
 | `/api/import/geojson` & `/api/export/geojson` | `POST` / `GET` | Import/export site mission polygons and Keep-Out No-Fly Zones as RFC 7946 GeoJSON |
 | `/api/interop/cot/ingest` & `/api/interop/cot` | `POST` / `GET` | Two-way ATAK CoT XML synchronization |

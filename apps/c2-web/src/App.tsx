@@ -335,6 +335,8 @@ export default function App() {
     [killedDrones, revokedDrones]
   );
   const activeBase = snapshot?.base_id ?? 'base-alpha';
+  const observerMode = snapshot?.observer_mode ?? false;
+  const stations = snapshot?.stations ?? [];
   const nextBase = activeBase === 'base-alpha' ? 'base-bravo' : 'base-alpha';
 
   const handleMapClick = useCallback(
@@ -482,7 +484,31 @@ export default function App() {
     });
     if (res?.ok) {
       const data = await res.json();
-      notify(`Authority Lease #${data.lease_epoch} handed off to ${data.active_base_id.toUpperCase()}`);
+      notify(
+        `Authority Lease #${data.lease_epoch} handed off to ${data.active_base_id.toUpperCase()}${
+          data.observer_mode ? ' (local station now OBSERVER)' : ''
+        }`
+      );
+    }
+  };
+
+  const claimAuthority = async () => {
+    const res = await safeFetch('/api/stations/claim', { method: 'POST' });
+    if (res?.ok) {
+      const data = await res.json();
+      notify(`Claimed Ed25519 Authority Lease #${data.lease_epoch} (${data.active_base_id.toUpperCase()} PRIMARY)`);
+    }
+  };
+
+  const toggleForwardStation = async () => {
+    const res = await safeFetch('/api/stations/spawn-peer', { method: 'POST' });
+    if (res?.ok) {
+      const data = await res.json();
+      notify(
+        data.active
+          ? `Deployed ${data.label} (+250m E, +200m N): Multi-Station RF roaming active`
+          : `Stood down forward station ${String(data.station_id).toUpperCase()}`
+      );
     }
   };
 
@@ -726,6 +752,7 @@ export default function App() {
       <TacticalMap
         origin={origin}
         baseId={activeBase}
+        stations={stations}
         basemapMode={basemapMode}
         pmtilesUrl={pmtilesUrl}
         drones={drones}
@@ -749,15 +776,37 @@ export default function App() {
         <div className="brand">
           <img src="/favicon.svg" alt="OpenFleet" className="brand-logo" />
           <span className="brand-title">OPENFLEET C2</span>
-          <span className={`pill ${activeBase === 'base-alpha' ? 'pill-blue' : 'pill-purple'}`}>
-            {activeBase === 'base-alpha' ? 'BASE-ALPHA (FIELD)' : 'BASE-BRAVO (HQ)'}
+          <span className={`pill ${observerMode ? 'pill-amber' : activeBase === 'base-alpha' ? 'pill-blue' : 'pill-purple'}`}>
+            {observerMode
+              ? `OBSERVER (CMD: ${activeBase.toUpperCase()})`
+              : activeBase === 'base-alpha'
+              ? 'BASE-ALPHA (FIELD)'
+              : 'BASE-BRAVO (HQ)'}
+            {stations.length > 1 ? ` · ${stations.length} STNS` : ''}
           </span>
+          {observerMode ? (
+            <button
+              className="btn btn-compact btn-primary"
+              title="Broadcast signed Ed25519 AuthorityLease (epoch + 1) to take command from remote station"
+              onClick={claimAuthority}
+            >
+              <ShieldCheck size={12} /> Claim Command
+            </button>
+          ) : (
+            <button
+              className="btn btn-compact"
+              title="Transfer Ed25519 Command Authority to Peer Geo-C2 Base"
+              onClick={handoffLease}
+            >
+              <ArrowLeftRight size={12} /> Handoff Lease
+            </button>
+          )}
           <button
             className="btn btn-compact"
-            title="Transfer Ed25519 Command Authority to Peer Geo-C2 Base"
-            onClick={handoffLease}
+            title="Toggle a forward peer Ground Control Station (+250m E, +200m N) for Multi-Station RF roaming"
+            onClick={toggleForwardStation}
           >
-            <ArrowLeftRight size={12} /> Handoff Lease
+            <Radio size={12} /> {stations.length > 1 ? '2+ Stations' : '+ Station'}
           </button>
         </div>
 

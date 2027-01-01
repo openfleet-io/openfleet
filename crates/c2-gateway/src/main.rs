@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use fleet_common::auth::{CommandSigner, Ed25519KeyringVerifier, Ed25519Signer};
 use fleet_common::cbba::SearchBundle;
 use fleet_common::emitter::{triangulate_rf_emitter, EmitterObservation};
@@ -26,8 +26,14 @@ use fleet_common::geo::{enu_horizontal_distance_m, GeoOrigin};
 use fleet_common::hlc::now_unix_ms;
 use fleet_common::planner::{plan_area_search, plan_perimeter_patrol, FleetCandidate};
 use fleet_common::security::{generate_payload_cipher, CipherSuite, MissionKeyBundle};
+use fleet_common::station::{
+    sign_authority_lease, verify_authority_lease, SignedAuthorityLease, StationPresence,
+};
 use fleet_common::store::EntityStore;
-use fleet_common::topics::{all_entities_selector, command_topic, entity_topic};
+use fleet_common::topics::{
+    all_entities_selector, all_stations_selector, command_topic, entity_topic, station_topic,
+    LEASE_TOPIC,
+};
 use fleet_cot_bridge::{entity_to_cot_xml, parse_cot_xml};
 use fleet_edge_agent::daa::AirTrafficContact;
 use fleet_edge_agent::flight_controller::MockSimController;
@@ -40,7 +46,7 @@ use fleet_edge_agent::safety_guard::{
 };
 use fleet_misb_klv::{entity_to_misb_klv, verify_misb_klv_checksum, MISB_0601_UNIVERSAL_KEY};
 use fleet_mock_sim::{FleetSpec, MockDroneConfig, SimVehicleKind, SimVehicleSpec};
-use fleet_net_chaos::{compute_mesh_topology, ChaosConfig, MeshTopology};
+use fleet_net_chaos::{compute_multi_station_mesh_topology, ChaosConfig, MeshTopology};
 use fleet_ota::AbSlotManager;
 use fleet_proto::command_payload::Command;
 use fleet_proto::{
@@ -129,11 +135,35 @@ struct Args {
     /// Optional local `.pmtiles` archive for 100% air-gapped offline basemaps (`/api/map/tiles.pmtiles`).
     #[arg(long, env = "OPENFLEET_PMTILES_PATH")]
     pmtiles: Option<PathBuf>,
+
+    /// Optional human-readable label for this Ground Control Station (e.g. "Field Truck Alpha").
+    #[arg(long)]
+    station_label: Option<String>,
+
+    /// This Ground Control Station's East offset (m) relative to mission GeoOrigin (for multi-station RF roaming).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    station_east: f64,
+
+    /// This Ground Control Station's North offset (m) relative to mission GeoOrigin.
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    station_north: f64,
+
+    /// Launch this station in Read-Only Observer mode (joins an active multi-station mesh without claiming command).
+    #[arg(long, default_value_t = false)]
+    start_as_observer: bool,
 }
 
 struct AppState {
+    local_station_id: String,
+    local_station_label: String,
+    local_station_enu: LocalEnuPosition,
     active_base_id: Mutex<String>,
+    observer_mode: Mutex<bool>,
     base_signers: HashMap<String, Arc<dyn CommandSigner>>,
+    base_signing_keys: HashMap<String, SigningKey>,
+    base_verifying_keys: HashMap<String, VerifyingKey>,
+    stations: Mutex<HashMap<String, StationPresence>>,
+    sim_peer_stations: Mutex<HashMap<String, StationPresence>>,
     origin: GeoOrigin,
     lease_epoch: Mutex<u64>,
     nonce: Mutex<u64>,
@@ -174,9 +204,12 @@ struct SecurityStatusDto {
 #[derive(Debug, Serialize)]
 struct StateSnapshot {
     base_id: String,
+    local_station_id: String,
+    observer_mode: bool,
     lease_epoch: u64,
     origin: [f64; 2],
     active_scenario: String,
+    stations: Vec<StationPresence>,
     entities: Vec<Entity>,
     active_mission: Option<MissionAreaDto>,
     chaos: ChaosConfig,
@@ -422,7 +455,129 @@ impl AppState {
         }
     }
 
+    fn local_station_presence(&self) -> StationPresence {
+        let observer = *self.observer_mode.lock().unwrap();
+        let lease_epoch = *self.lease_epoch.lock().unwrap();
+        let rf_range_m = self.ddil.chaos.read().unwrap().rf_range_m;
+        let wgs = self.origin.enu_to_wgs84(&self.local_station_enu);
+        let role = if observer { "OBSERVER" } else { "PRIMARY" };
+        StationPresence {
+            station_id: self.local_station_id.clone(),
+            label: self.local_station_label.clone(),
+            role: role.into(),
+            lease_epoch,
+            pos_wgs: [wgs.lon_deg, wgs.lat_deg, wgs.alt_amsl_m],
+            pos_enu: [
+                self.local_station_enu.east_m,
+                self.local_station_enu.north_m,
+                self.local_station_enu.up_m,
+            ],
+            rf_range_m,
+            last_seen_ms: now_unix_ms(),
+        }
+    }
+
+    fn all_active_stations(&self) -> Vec<StationPresence> {
+        let active_holder = self.active_base_id.lock().unwrap().clone();
+        let lease_epoch = *self.lease_epoch.lock().unwrap();
+        let rf_range_m = self.ddil.chaos.read().unwrap().rf_range_m;
+        let mut merged: HashMap<String, StationPresence> = HashMap::new();
+        merged.insert(self.local_station_id.clone(), self.local_station_presence());
+        for (id, st) in self.stations.lock().unwrap().iter() {
+            if id != &self.local_station_id {
+                merged.insert(id.clone(), st.clone());
+            }
+        }
+        for (id, st) in self.sim_peer_stations.lock().unwrap().iter() {
+            let mut s = st.clone();
+            s.role = if active_holder == s.station_id {
+                "PRIMARY".into()
+            } else {
+                "OBSERVER".into()
+            };
+            s.lease_epoch = lease_epoch;
+            s.rf_range_m = rf_range_m;
+            s.last_seen_ms = now_unix_ms();
+            merged.entry(id.clone()).or_insert(s);
+        }
+        let mut list: Vec<StationPresence> = merged.into_values().collect();
+        list.sort_by(|a, b| a.station_id.cmp(&b.station_id));
+        list
+    }
+
+    async fn broadcast_signed_lease(
+        &self,
+        signer_id: &str,
+        holder_base_id: &str,
+        lease_epoch: u64,
+        reason: &str,
+    ) {
+        let sk = self
+            .base_signing_keys
+            .get(signer_id)
+            .or_else(|| self.base_signing_keys.get(&self.local_station_id))
+            .or_else(|| self.base_signing_keys.values().next());
+        let Some(sk) = sk else {
+            return;
+        };
+        let actual_signer = if self.base_signing_keys.contains_key(signer_id) {
+            signer_id
+        } else {
+            &self.local_station_id
+        };
+        let lease = sign_authority_lease(
+            sk,
+            actual_signer,
+            holder_base_id,
+            lease_epoch,
+            now_unix_ms(),
+            reason,
+        );
+        if let Ok(raw) = serde_json::to_vec(&lease) {
+            if let Ok(wire) = self.ddil.cipher.encrypt(LEASE_TOPIC.as_bytes(), &raw) {
+                let _ = self.session.put(LEASE_TOPIC, wire).await;
+            }
+        }
+    }
+
+    fn apply_remote_lease(&self, lease: SignedAuthorityLease) -> Result<bool> {
+        verify_authority_lease(&lease, &self.base_verifying_keys)?;
+        let mut ep = self.lease_epoch.lock().unwrap();
+        if lease.lease_epoch <= *ep {
+            return Ok(false);
+        }
+        *ep = lease.lease_epoch;
+        drop(ep);
+
+        *self.active_base_id.lock().unwrap() = lease.holder_base_id.clone();
+        let fenced = lease.holder_base_id != self.local_station_id;
+        *self.observer_mode.lock().unwrap() = fenced;
+        self.ddil.push_event(format!(
+            "DISTRIBUTED LEASE SYNC: {} holds Ed25519 LEASE #{} (local {} -> {})",
+            lease.holder_base_id.to_uppercase(),
+            lease.lease_epoch,
+            self.local_station_id.to_uppercase(),
+            if fenced {
+                "READ-ONLY OBSERVER"
+            } else {
+                "PRIMARY COMMAND"
+            }
+        ));
+        self.broadcast_now();
+        Ok(true)
+    }
+
     async fn send_signed_command(&self, drone_id: &str, payload: CommandPayload) -> Result<()> {
+        if *self.observer_mode.lock().unwrap() {
+            let holder = self.active_base_id.lock().unwrap().clone();
+            let epoch = *self.lease_epoch.lock().unwrap();
+            anyhow::bail!(
+                "Station '{}' is fenced in READ-ONLY OBSERVER mode (active lease held by '{}' #{}); claim authority lease first",
+                self.local_station_id,
+                holder,
+                epoch
+            );
+        }
         let base_id = self.active_base_id.lock().unwrap().clone();
         let signer = self
             .base_signers
@@ -499,6 +654,8 @@ impl AppState {
             })
             .collect();
         entities.sort_by(|a, b| a.id.cmp(&b.id));
+        drop(store);
+
         let mut revoked: Vec<String> = self
             .ddil
             .revoked_drones
@@ -515,16 +672,28 @@ impl AppState {
             .unwrap()
             .suite_name()
             .to_uppercase();
+        let base_id = self.active_base_id.lock().unwrap().clone();
+        let observer_mode = *self.observer_mode.lock().unwrap();
+        let lease_epoch = *self.lease_epoch.lock().unwrap();
+        let active_scenario = self.active_scenario.lock().unwrap().clone();
+        let stations = self.all_active_stations();
+        let active_mission = self.active_polygon.lock().unwrap().clone();
+        let chaos = self.ddil.chaos.read().unwrap().clone();
+        let topology = self.ddil.topology.read().unwrap().clone();
+        let events = self.ddil.events.lock().unwrap().clone();
         StateSnapshot {
-            base_id: self.active_base_id.lock().unwrap().clone(),
-            lease_epoch: *self.lease_epoch.lock().unwrap(),
+            base_id,
+            local_station_id: self.local_station_id.clone(),
+            observer_mode,
+            lease_epoch,
             origin: [self.origin.lon_deg, self.origin.lat_deg],
-            active_scenario: self.active_scenario.lock().unwrap().clone(),
+            active_scenario,
+            stations,
             entities,
-            active_mission: self.active_polygon.lock().unwrap().clone(),
-            chaos: self.ddil.chaos.read().unwrap().clone(),
-            topology: self.ddil.topology.read().unwrap().clone(),
-            events: self.ddil.events.lock().unwrap().clone(),
+            active_mission,
+            chaos,
+            topology,
+            events,
             security: SecurityStatusDto {
                 cipher: self.ddil.cipher.name().into(),
                 signature: sig_suite,
@@ -1194,7 +1363,12 @@ async fn post_lease_handoff(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LeaseHandoffRequest>,
 ) -> impl IntoResponse {
-    if !state.base_signers.contains_key(&req.target_base_id) {
+    let known_remote = state
+        .stations
+        .lock()
+        .unwrap()
+        .contains_key(&req.target_base_id);
+    if !state.base_signers.contains_key(&req.target_base_id) && !known_remote {
         return (StatusCode::BAD_REQUEST, "unknown target_base_id").into_response();
     }
     let new_epoch = {
@@ -1208,19 +1382,160 @@ async fn post_lease_handoff(
         *b = req.target_base_id.clone();
         old
     };
+    // If handing off to a real remote peer station discovered on Zenoh, fence local station into Observer mode.
+    let should_fence = known_remote && req.target_base_id != state.local_station_id;
+    *state.observer_mode.lock().unwrap() = should_fence;
+
+    state
+        .broadcast_signed_lease(
+            &state.local_station_id,
+            &req.target_base_id,
+            new_epoch,
+            &format!("handoff_from_{prev}"),
+        )
+        .await;
+
     state.ddil.push_event(format!(
-        "GEO-C2 LEASE HANDOFF: {} -> {} (Ed25519 LEASE #{})",
+        "GEO-C2 LEASE HANDOFF: {} -> {} (Ed25519 LEASE #{}{})",
         prev.to_uppercase(),
         req.target_base_id.to_uppercase(),
-        new_epoch
+        new_epoch,
+        if should_fence {
+            ", local fenced to OBSERVER"
+        } else {
+            ""
+        }
     ));
     state.broadcast_now();
 
     Json(serde_json::json!({
         "active_base_id": req.target_base_id,
+        "local_station_id": state.local_station_id,
+        "observer_mode": should_fence,
         "lease_epoch": new_epoch,
     }))
     .into_response()
+}
+
+async fn get_stations(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let active_base_id = state.active_base_id.lock().unwrap().clone();
+    let lease_epoch = *state.lease_epoch.lock().unwrap();
+    let observer_mode = *state.observer_mode.lock().unwrap();
+    let stations = state.all_active_stations();
+    Json(serde_json::json!({
+        "local_station_id": state.local_station_id,
+        "active_base_id": active_base_id,
+        "lease_epoch": lease_epoch,
+        "observer_mode": observer_mode,
+        "stations": stations,
+    }))
+}
+
+async fn post_claim_authority(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let new_epoch = {
+        let mut ep = state.lease_epoch.lock().unwrap();
+        *ep += 1;
+        *ep
+    };
+    let prev = {
+        let mut b = state.active_base_id.lock().unwrap();
+        let old = b.clone();
+        *b = state.local_station_id.clone();
+        old
+    };
+    *state.observer_mode.lock().unwrap() = false;
+
+    state
+        .broadcast_signed_lease(
+            &state.local_station_id,
+            &state.local_station_id,
+            new_epoch,
+            "operator_claim",
+        )
+        .await;
+
+    state.ddil.push_event(format!(
+        "AUTHORITY CLAIMED: {} took Ed25519 LEASE #{} from {} (PRIMARY COMMAND active)",
+        state.local_station_id.to_uppercase(),
+        new_epoch,
+        prev.to_uppercase()
+    ));
+    state.broadcast_now();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "active_base_id": state.local_station_id,
+        "observer_mode": false,
+        "lease_epoch": new_epoch,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SpawnPeerStationRequest {
+    station_id: Option<String>,
+    label: Option<String>,
+    east_m: Option<f64>,
+    north_m: Option<f64>,
+}
+
+async fn post_toggle_peer_station(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<SpawnPeerStationRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let sid = req.station_id.unwrap_or_else(|| {
+        if state.local_station_id == "base-alpha" {
+            "base-bravo".into()
+        } else {
+            "base-alpha".into()
+        }
+    });
+    let mut peers = state.sim_peer_stations.lock().unwrap();
+    if peers.remove(&sid).is_some() {
+        drop(peers);
+        state.ddil.push_event(format!(
+            "FORWARD STATION STOOD DOWN: {} removed from RF mesh",
+            sid.to_uppercase()
+        ));
+        state.broadcast_now();
+        return Json(serde_json::json!({ "ok": true, "active": false, "station_id": sid }));
+    }
+
+    let east = req.east_m.unwrap_or(250.0);
+    let north = req.north_m.unwrap_or(200.0);
+    let enu = LocalEnuPosition {
+        east_m: east,
+        north_m: north,
+        up_m: 0.0,
+    };
+    let wgs = state.origin.enu_to_wgs84(&enu);
+    let label = req
+        .label
+        .unwrap_or_else(|| format!("{} (FORWARD)", sid.to_uppercase()));
+    let rf_range_m = state.ddil.chaos.read().unwrap().rf_range_m;
+    let lease_epoch = *state.lease_epoch.lock().unwrap();
+    peers.insert(
+        sid.clone(),
+        StationPresence {
+            station_id: sid.clone(),
+            label: label.clone(),
+            role: "OBSERVER".into(),
+            lease_epoch,
+            pos_wgs: [wgs.lon_deg, wgs.lat_deg, wgs.alt_amsl_m],
+            pos_enu: [east, north, 0.0],
+            rf_range_m,
+            last_seen_ms: now_unix_ms(),
+        },
+    );
+    drop(peers);
+
+    state.ddil.push_event(format!(
+        "MULTI-STATION RF MESH: Deployed {} at +{:.0}m E, +{:.0}m N (200m RF roaming bubble active)",
+        label, east, north
+    ));
+    state.broadcast_now();
+    Json(serde_json::json!({ "ok": true, "active": true, "station_id": sid, "label": label }))
 }
 
 async fn post_copilot_plan(
@@ -3061,45 +3376,49 @@ async fn main() -> Result<()> {
     let origin = GeoOrigin::new(args.origin_lat, args.origin_lon, args.origin_alt);
 
     // Provision pluggable signers/verifiers & PayloadCipher (from MissionKeyBundle or CLI suite).
-    let (base_signers, verifying_keys, active_cipher) = if let Some(keys_path) = &args.keys {
-        let bundle = MissionKeyBundle::load_from_file(keys_path)?;
-        let cipher = bundle.to_payload_cipher()?;
-        let signers: HashMap<String, Arc<dyn CommandSigner>> = bundle
-            .base_signing_keys()?
-            .into_iter()
-            .map(|(id, sk)| {
-                (
-                    id,
-                    Arc::new(Ed25519Signer::new(sk)) as Arc<dyn CommandSigner>,
-                )
-            })
-            .collect();
-        info!(
-            mission = %bundle.mission_id,
-            cipher = cipher.name(),
-            path = %keys_path.display(),
-            "Loaded offline MissionKeyBundle"
-        );
-        (signers, bundle.base_verifying_keys()?, cipher)
-    } else {
-        let suite = CipherSuite::parse_name(&args.cipher)?;
-        let mut csprng = OsRng;
-        let key_alpha = SigningKey::generate(&mut csprng);
-        let key_bravo = SigningKey::generate(&mut csprng);
-        let mut signers: HashMap<String, Arc<dyn CommandSigner>> = HashMap::new();
-        let mut vk = HashMap::new();
-        vk.insert("base-alpha".to_string(), key_alpha.verifying_key());
-        vk.insert("base-bravo".to_string(), key_bravo.verifying_key());
-        signers.insert(
-            "base-alpha".to_string(),
-            Arc::new(Ed25519Signer::new(key_alpha)),
-        );
-        signers.insert(
-            "base-bravo".to_string(),
-            Arc::new(Ed25519Signer::new(key_bravo)),
-        );
-        (signers, vk, generate_payload_cipher(suite))
-    };
+    let (base_signers, base_signing_keys, verifying_keys, active_cipher) =
+        if let Some(keys_path) = &args.keys {
+            let bundle = MissionKeyBundle::load_from_file(keys_path)?;
+            let cipher = bundle.to_payload_cipher()?;
+            let raw_keys = bundle.base_signing_keys()?;
+            let signers: HashMap<String, Arc<dyn CommandSigner>> = raw_keys
+                .iter()
+                .map(|(id, sk)| {
+                    (
+                        id.clone(),
+                        Arc::new(Ed25519Signer::new(sk.clone())) as Arc<dyn CommandSigner>,
+                    )
+                })
+                .collect();
+            info!(
+                mission = %bundle.mission_id,
+                cipher = cipher.name(),
+                path = %keys_path.display(),
+                "Loaded offline MissionKeyBundle"
+            );
+            (signers, raw_keys, bundle.base_verifying_keys()?, cipher)
+        } else {
+            let suite = CipherSuite::parse_name(&args.cipher)?;
+            let mut csprng = OsRng;
+            let key_alpha = SigningKey::generate(&mut csprng);
+            let key_bravo = SigningKey::generate(&mut csprng);
+            let mut signers: HashMap<String, Arc<dyn CommandSigner>> = HashMap::new();
+            let mut raw_keys: HashMap<String, SigningKey> = HashMap::new();
+            let mut vk = HashMap::new();
+            vk.insert("base-alpha".to_string(), key_alpha.verifying_key());
+            vk.insert("base-bravo".to_string(), key_bravo.verifying_key());
+            signers.insert(
+                "base-alpha".to_string(),
+                Arc::new(Ed25519Signer::new(key_alpha.clone())),
+            );
+            signers.insert(
+                "base-bravo".to_string(),
+                Arc::new(Ed25519Signer::new(key_bravo.clone())),
+            );
+            raw_keys.insert("base-alpha".to_string(), key_alpha);
+            raw_keys.insert("base-bravo".to_string(), key_bravo);
+            (signers, raw_keys, vk, generate_payload_cipher(suite))
+        };
 
     let mut zcfg = zenoh::Config::default();
     if args.zenoh_router {
@@ -3129,7 +3448,9 @@ async fn main() -> Result<()> {
 
     let ddil_ctx = DdilSimContext {
         cipher: active_cipher,
-        verifier: RwLock::new(Arc::new(Ed25519KeyringVerifier::new(verifying_keys))),
+        verifier: RwLock::new(Arc::new(Ed25519KeyringVerifier::new(
+            verifying_keys.clone(),
+        ))),
         ..Default::default()
     };
     let ddil: SharedDdilContext = Arc::new(ddil_ctx);
@@ -3206,9 +3527,32 @@ async fn main() -> Result<()> {
         },
     ]));
 
+    let local_station_label = args.station_label.clone().unwrap_or_else(|| {
+        if args.base_id == "base-alpha" {
+            "BASE-ALPHA (FIELD)".into()
+        } else if args.base_id == "base-bravo" {
+            "BASE-BRAVO (HQ)".into()
+        } else {
+            args.base_id.to_uppercase()
+        }
+    });
+    let local_station_enu = LocalEnuPosition {
+        east_m: args.station_east,
+        north_m: args.station_north,
+        up_m: 0.0,
+    };
+
     let state = Arc::new(AppState {
+        local_station_id: args.base_id.clone(),
+        local_station_label,
+        local_station_enu,
         active_base_id: Mutex::new(args.base_id.clone()),
+        observer_mode: Mutex::new(args.start_as_observer),
         base_signers,
+        base_signing_keys,
+        base_verifying_keys: verifying_keys,
+        stations: Mutex::new(HashMap::new()),
+        sim_peer_stations: Mutex::new(HashMap::new()),
         origin,
         lease_epoch: Mutex::new(1),
         nonce: Mutex::new(0),
@@ -3281,32 +3625,125 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Background DDIL Mesh Topology engine (excludes both killed & cryptographically revoked nodes).
+    // Background Zenoh subscribers for distributed multi-station presence & signed AuthorityLease sync!
+    {
+        let st_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let sub = st_state
+                .session
+                .declare_subscriber(all_stations_selector())
+                .await
+                .expect("zenoh station subscriber");
+            while let Ok(sample) = sub.recv_async().await {
+                let topic = sample.key_expr().as_str();
+                let raw = sample.payload().to_bytes();
+                let Ok(plain) = st_state.ddil.cipher.decrypt(topic.as_bytes(), &raw) else {
+                    continue;
+                };
+                if let Ok(mut presence) = serde_json::from_slice::<StationPresence>(&plain) {
+                    if presence.station_id == st_state.local_station_id {
+                        continue;
+                    }
+                    presence.last_seen_ms = now_unix_ms();
+                    let is_new = {
+                        let mut map = st_state.stations.lock().unwrap();
+                        map.insert(presence.station_id.clone(), presence.clone())
+                            .is_none()
+                    };
+                    if is_new {
+                        st_state.ddil.push_event(format!(
+                            "PEER STATION JOINED: {} ({}) at [{:.0}m E, {:.0}m N]",
+                            presence.label,
+                            presence.station_id,
+                            presence.pos_enu[0],
+                            presence.pos_enu[1]
+                        ));
+                    }
+                }
+            }
+        });
+    }
+    {
+        let lease_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let sub = lease_state
+                .session
+                .declare_subscriber(LEASE_TOPIC)
+                .await
+                .expect("zenoh authority lease subscriber");
+            while let Ok(sample) = sub.recv_async().await {
+                let raw = sample.payload().to_bytes();
+                let Ok(plain) = lease_state
+                    .ddil
+                    .cipher
+                    .decrypt(LEASE_TOPIC.as_bytes(), &raw)
+                else {
+                    continue;
+                };
+                if let Ok(lease) = serde_json::from_slice::<SignedAuthorityLease>(&plain) {
+                    if let Err(err) = lease_state.apply_remote_lease(lease) {
+                        warn!(%err, "Rejected invalid distributed AuthorityLease over Zenoh");
+                    }
+                }
+            }
+        });
+    }
+
+    // Background DDIL Mesh Topology engine (multi-station RF roaming + 1 Hz station presence heartbeat).
     {
         let topo_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let base_enu = LocalEnuPosition {
-                east_m: 0.0,
-                north_m: 0.0,
-                up_m: 0.0,
-            };
             let mut interval = tokio::time::interval(Duration::from_millis(200));
             let mut tick_count = 0u64;
             loop {
                 interval.tick().await;
                 tick_count = tick_count.wrapping_add(1);
+                let now_ms = now_unix_ms();
+                if tick_count.is_multiple_of(5) {
+                    // 1 Hz: broadcast local station presence & prune peer stations unseen > 12s.
+                    let local_p = topo_state.local_station_presence();
+                    if let Ok(raw) = serde_json::to_vec(&local_p) {
+                        let topic = station_topic(&local_p.station_id);
+                        if let Ok(wire) = topo_state.ddil.cipher.encrypt(topic.as_bytes(), &raw) {
+                            let _ = topo_state.session.put(&topic, wire).await;
+                        }
+                    }
+                    topo_state
+                        .stations
+                        .lock()
+                        .unwrap()
+                        .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) < 12_000);
+                }
                 if tick_count.is_multiple_of(25) {
                     if let Ok(mut st) = topo_state.store.lock() {
-                        st.prune_expired(now_unix_ms());
+                        st.prune_expired(now_ms);
                     }
                 }
-                let base_id = topo_state.active_base_id.lock().unwrap().clone();
                 let positions = topo_state.ddil.live_positions.read().unwrap().clone();
                 let mut chaos = topo_state.ddil.chaos.read().unwrap().clone();
                 for r in topo_state.ddil.revoked_drones.read().unwrap().iter() {
                     chaos.killed_drones.insert(r.clone());
                 }
-                let topo = compute_mesh_topology(origin, &base_id, &base_enu, &positions, &chaos);
+                let station_coords: Vec<(String, LocalEnuPosition)> = topo_state
+                    .all_active_stations()
+                    .into_iter()
+                    .map(|s| {
+                        (
+                            s.station_id,
+                            LocalEnuPosition {
+                                east_m: s.pos_enu[0],
+                                north_m: s.pos_enu[1],
+                                up_m: s.pos_enu[2],
+                            },
+                        )
+                    })
+                    .collect();
+                let topo = compute_multi_station_mesh_topology(
+                    origin,
+                    &station_coords,
+                    &positions,
+                    &chaos,
+                );
                 *topo_state.ddil.topology.write().unwrap() = topo;
 
                 // Update 50-Drone Swarm Scale Mode agents when enabled.
@@ -3508,6 +3945,9 @@ async fn main() -> Result<()> {
         .route("/api/fleet/spawn", post(post_spawn_vehicle))
         .route("/api/fleet/spawn/{id}", delete(delete_spawned_vehicle))
         .route("/api/bases/handoff", post(post_lease_handoff))
+        .route("/api/stations", get(get_stations))
+        .route("/api/stations/claim", post(post_claim_authority))
+        .route("/api/stations/spawn-peer", post(post_toggle_peer_station))
         .route("/api/demo/reset", post(post_demo_reset))
         .route("/api/copilot/plan", post(post_copilot_plan))
         .route("/api/replay/frames", get(get_replay_frames))
