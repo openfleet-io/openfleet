@@ -42,7 +42,7 @@
 \pagestyle{fancy}
 \fancyhf{}
 \fancyhead[L]{\footnotesize\color{MutedGray}\textbf{OpenFleet:} Technical Architecture \& Engineering Specification}
-\fancyhead[R]{\footnotesize\color{MutedGray}v0.6 (Apache-2.0 Open Core)}
+\fancyhead[R]{\footnotesize\color{MutedGray}v0.7 (Apache-2.0 Open Core)}
 \fancyfoot[L]{\footnotesize\color{MutedGray}Hardware-Agnostic Autonomous ISR Fleet Platform}
 \fancyfoot[R]{\footnotesize\color{MutedGray}Page \thepage}
 \renewcommand{\headrulewidth}{0.4pt}
@@ -85,9 +85,9 @@
 \noindent
 \begin{tabularx}{\linewidth}{@{}l Y l Y@{}}
 \toprule
-\textbf{Version} & 0.6 (Full Software Suite: Replay/AAR, A/B OTA, EO/IR HUD, LLM) & \textbf{License} & Apache-2.0 Open Core + Modular Extensions \\
+\textbf{Version} & 0.7 (Multi-Type Sim, 50/100-UAS Bench, TDOA, 2-Way CoT, ROS 2) & \textbf{License} & Apache-2.0 Open Core + Modular Extensions \\
 \textbf{Core Stack} & Pure Rust, Eclipse Zenoh, Protobuf v3 & \textbf{C2 Frontend} & React 19, TypeScript, MapLibre GL, Deck.gl \\
-\textbf{Crypto} & Pluggable AEAD (ChaCha20 / AES-256-GCM / No-Op), Ed25519 & \textbf{Interop} & MAVLink v2, ATAK CoT, MISB 0601 KLV, GeoJSON, MCAP, ONNX \\
+\textbf{Crypto} & Pluggable AEAD (ChaCha20 / AES-256-GCM / No-Op), Ed25519 & \textbf{Interop} & MAVLink v2, 2-Way CoT, MISB KLV, GeoJSON, ROS 2, MCAP \\
 \bottomrule
 \end{tabularx}
 
@@ -177,14 +177,15 @@ The workspace separates the \textbf{Apache-2.0 Open Core} (\texttt{proto/}, \tex
 \textbf{Path} & \textbf{Crate / Artifact} & \textbf{Boundary} & \textbf{Core Responsibilities} \\
 \midrule
 \texttt{proto/fleet-proto/} & \texttt{fleet-proto} & Open Core & Standalone Protobuf v3 schema (\texttt{entity.proto}, \texttt{command.proto}), built with vendored \texttt{protoc} \\
-\texttt{crates/common/} & \texttt{fleet-common} & Open Core & WGS84$\leftrightarrow$ENU math, HLC, CRDT \texttt{EntityStore}, ISR planner + NFZ visibility-graph detour, CBBA, Track Fusion, pluggable AEAD/Ed25519, \texttt{ReplayGuard}, \texttt{fleet-keygen} \\
-\texttt{crates/mock-sim/} & \texttt{fleet-mock-sim} & Open Core & 30-second kinematic 3D drone physics: wind drag, climb power, LiPo curve, 0W \texttt{PerchAndStare}, home-dock auto-recharge \\
+\texttt{crates/common/} & \texttt{fleet-common} & Open Core & WGS84$\leftrightarrow$ENU, HLC, CRDT, Planner + NFZ detour, CBBA, Track Fusion, RF Jammer TDOA, AEAD/Ed25519, \texttt{fleet-keygen}, \texttt{fleet-bench} \\
+\texttt{crates/mock-sim/} & \texttt{fleet-mock-sim} & Open Core & Configurable 5-type physics (\textbf{Multirotor}, \textbf{VTOL}, \textbf{Fixed-Wing}, \textbf{UGV}, \textbf{USV}), JSON \texttt{FleetSpec} (\texttt{sim/fleets/}), 0W Perch, dock recharge \\
 \texttt{crates/net-chaos/} & \texttt{fleet-net-chaos} & Open Core & DDIL multi-bearer topology engine: cellular blackouts, dead zones, altitude-extended RF range, multi-hop BFS \\
-\texttt{crates/edge-agent/} & \texttt{fleet-edge-agent} & Open Core & \texttt{FlightController} trait, \texttt{SafetyEnergyGuard} (NFZ detour), ADS-B \texttt{daa} yielding, \texttt{NavSupervisor}, \texttt{McapRecorder}, \texttt{LiveEdgeAgent} \\
-\texttt{crates/c2-gateway/} & \texttt{fleet-c2-gateway} & Open Core & Axum REST/WS C2 server, AEAD Zenoh subscriber, Track Fusion + thumbnails, Zero-Gap Relief, Geo-Lease, CoT/KLV export, MCAP \\
-\texttt{extensions/cot-bridge/} & \texttt{fleet-cot-bridge} & Extension & Standards-compliant ATAK Cursor-on-Target (CoT) XML serializer \\
+\texttt{crates/edge-agent/} & \texttt{fleet-edge-agent} & Open Core & \texttt{FlightController} trait, surface/airborne \texttt{LiveEdgeAgent}, \texttt{SafetyEnergyGuard}, ADS-B \texttt{daa}, \texttt{NavSupervisor}, MCAP \\
+\texttt{crates/c2-gateway/} & \texttt{fleet-c2-gateway} & Open Core & Axum C2 server, \texttt{--fleet-config}, \texttt{/api/fleet/spawn}, 50-UAS stress, TDOA, 2-Way CoT, KLV, GeoJSON, Replay/AAR, LLM Copilot \\
+\texttt{extensions/cot-bridge/} & \texttt{fleet-cot-bridge} & Extension & Two-way ATAK Cursor-on-Target (CoT) XML serializer \& parser for UAS/VTOL/FW/UGV/USV, ADS-B, and tracks \\
 \texttt{extensions/misb-klv/} & \texttt{fleet-misb-klv} & Extension & Zero-dependency MISB ST 0601.19 (STANAG 4609) KLV binary metadata encoder with BCC-16 checksum \\
 \texttt{extensions/fleet-ota/} & \texttt{fleet-ota} & Extension & Ed25519+SHA-256 signed air-gapped A/B OTA verifier, rollback slot manager, and \texttt{fleet-ota-cli} \\
+\texttt{adapters/ros2/} & \texttt{openfleet\_ros2\_bridge} & Open Core & ROS 2 Humble/Jazzy bridge connecting UGVs, USVs, and custom perception stacks into OpenFleet \\
 \texttt{deploy/} & \texttt{systemd} + watchdog & Field Kit & ARM64 Jetson/RPi5 systemd service, automatic A/B boot rollback watchdog, and \texttt{HARDWARE\_BRINGUP.md} \\
 \texttt{apps/c2-web/} & \texttt{openfleet-c2-web} & Open Core & React 19 + TypeScript + MapLibre GL + Deck.gl dark tactical 3D map HUD + Edge Vision \& KLV modals \\
 \texttt{perception/} & \texttt{perception/} & Open Core & ONNX Runtime YOLOv8/v11 detector, WGS84 ray-cast geo-projection, IoU tracker, compact JPEG crop sidecar \\
@@ -485,12 +486,14 @@ Breadth-First Search from the active Base Station yields 1-hop (\texttt{RF\_MESH
   \item \textbf{Airborne Comms Relay (\texttt{COMMS\_RELAY}):} A relay drone climbs to $88\,\text{m}$ at the horizontal midpoint between Base and the farthest active aircraft, establishing a live 2-hop RF bridge.
 \end{itemize}
 
+\clearpage
 % ==================== SECTION 7 ====================
 \section{C2 Gateway API, Black-Box Logging \& Interoperability}
 
 \begin{table}[H]
 \centering
-\footnotesize
+\scriptsize
+\renewcommand{\arraystretch}{0.95}
 \begin{tabularx}{\linewidth}{@{}l l Y@{}}
 \toprule
 \textbf{Endpoint} & \textbf{Payload / Format} & \textbf{Behavior} \\
@@ -515,12 +518,17 @@ Breadth-First Search from the active Base Station yields 1-hop (\texttt{RF\_MESH
 \texttt{POST /api/drones/\{id\}/command} & \texttt{\{action\}} & Signed single-aircraft override (\texttt{rtb}, \texttt{hold}, \texttt{land}, \texttt{perch}) \\
 \texttt{POST /api/chaos/cellular} & \texttt{\{enabled\}} & Toggles global cellular blackout (DDIL mode) \\
 \texttt{POST /api/chaos/adsb-intruder} & JSON response & Spawns live moving manned helicopter (\texttt{MEDEVAC-1}) to exercise automated ADS-B DAA yielding \\
+\texttt{POST /api/chaos/swarm-stress} & \texttt{\{count\}} & Toggles 50-UAS live swarm scale stress mode alongside baseline full-physics vehicles \\
+\texttt{GET /api/fleet/presets} & JSON presets & Returns configurable fleet presets (\texttt{default}, \texttt{mixed}, \texttt{maritime}) and supported vehicle kinds \\
+\texttt{POST /api/fleet/spawn} & \texttt{SimVehicleSpec} & Dynamically spawns a live full-physics \texttt{LiveEdgeAgent} (Multirotor, VTOL, Fixed-Wing, UGV, or USV) \\
+\texttt{POST /api/plays/multi-domain} & JSON response & Spawns/stands down live autonomous \texttt{FW-SCOUT-1}, \texttt{VTOL-1}, \texttt{UGV-1}, and \texttt{USV-1} agents \\
+\texttt{POST /api/plays/triangulate-jammer} & JSON fix + CEP & Runs 3-drone Gauss-Newton RF TDOA multilateration (\texttt{emitter.rs}) to locate hidden GPS jammers \\
 \texttt{POST /api/chaos/gps-jamming} & \texttt{\{enabled\}} & Injects/clears simulated GPS jamming to exercise \texttt{NavSupervisor} VIO/TRN failover \\
 \texttt{POST /api/chaos/kill/\{id\}} & JSON response & Injects/clears simulated airframe failure and triggers CBBA self-healing \\
 \texttt{POST /api/security/revoke/\{id\}} & JSON response & Cryptographically blacklists node across mesh and triggers CBBA healing \\
 \texttt{POST /api/fleet/deploy-relay} & JSON response & Deploys reachable aircraft to $88\,\text{m}$ midpoint \texttt{COMMS\_RELAY} \\
 \texttt{POST /api/bases/handoff} & \texttt{\{target\_base\_id\}} & Transfers Ed25519 Authority Lease (\texttt{base-alpha} $\leftrightarrow$ \texttt{base-bravo}) \\
-\texttt{GET /api/interop/cot} & \texttt{application/xml} & Exports live UAS (\texttt{a-f-A-M-H-Q}) and tracks (\texttt{a-u-G}) as ATAK CoT XML \\
+\texttt{GET/POST /api/interop/cot*} & \texttt{application/xml} & Two-way ATAK CoT XML export (UAS/VTOL/FW/UGV/USV + tracks) and inbound TAK marker ingestion \\
 \texttt{GET /api/interop/klv/\{id\}} & JSON + KLV hex & Encodes live telemetry as MISB ST 0601.19 (STANAG 4609) KLV binary with verified BCC-16 checksum \\
 \bottomrule
 \end{tabularx}
@@ -567,40 +575,42 @@ OpenFleet integrates AI selectively across four decoupled layers while keeping a
 % ==================== SECTION 10 ====================
 \section{Verification Matrix \& Developer Runbook}
 
-All 39 automated Rust unit tests and 5 Python tests (2 SDK + 3 Perception) compile and pass with zero Clippy, Rustdoc, Ruff, or ESLint warnings alongside the TypeScript production build (\texttt{tsc -b \&\& vite build}), \texttt{cargo-deny} Apache-2.0 license gate, and \texttt{aarch64-unknown-linux-gnu} ARM64 companion cross-compilation on GitHub Actions CI. Live verification covers cellular blackout, 88\,m relay bridging, CBBA fault healing, geo-lease handoff, ATAK CoT + MISB ST 0601.19 KLV + RFC 7946 GeoJSON export, GPS-jamming VIO/TRN failover, dynamic Keep-Out NFZ visibility-graph detours, automated ADS-B DAA yielding, Zero-Gap Predictive Relief, in-browser MCAP Mission Replay + AAR compliance reports, live EO/IR KLV HUD, signed A/B OTA rollback, ONNX YOLO edge vision thumbnails, local LLM Copilot allowlisting, compromised-drone revocation, and live 4-drone cross-machine ArduCopter SITL flight + \texttt{LEASE \#2} failover.
+All 44 automated Rust unit tests and 9 Python tests (2 SDK + 5 Perception + 2 ROS 2) compile and pass with zero Clippy, Rustdoc, Ruff, or ESLint warnings alongside the TypeScript production build (\texttt{tsc -b \&\& vite build}), \texttt{cargo-deny} Apache-2.0 license gate, and \texttt{aarch64-unknown-linux-gnu} ARM64 companion cross-compilation on GitHub Actions CI. Measured release benchmarks (\texttt{cargo run --release --bin fleet-bench}, documented in \texttt{docs/BENCHMARKS.md}) verify 671,745 AES-256-GCM+Protobuf frames/sec ($1.49\,\mu\text{s}$/frame), 12,519 Ed25519 commands/sec, $20.7\,\mu\text{s}$ 50-drone CRDT merge, $75.1\,\mu\text{s}$ 50-drone CBBA 20\%-attrition self-healing, $0.71\,\mu\text{s}$ 2D visibility-graph NFZ detour routing, and $0.32\,\mu\text{s}$ 3-drone RF jammer TDOA multilateration.
 
 \begin{table}[H]
 \centering
 \footnotesize
 \begin{tabularx}{\linewidth}{@{}l l Y@{}}
 \toprule
-\textbf{Crate / Package} & \textbf{Unit Test Group (44 Total)} & \textbf{Verified Invariants} \\
+\textbf{Crate / Package} & \textbf{Unit Test Group (53 Total)} & \textbf{Verified Invariants} \\
 \midrule
-\texttt{fleet-common} (16) & \texttt{geo}, \texttt{hlc}, \texttt{store} (4 tests) & Sub-mm ENU$\leftrightarrow$WGS84, HLC monotonicity, LWW partial CRDT merges, TTL expiration pruning \\
+\texttt{fleet-common} (17) & \texttt{geo}, \texttt{hlc}, \texttt{store} (4 tests) & Sub-mm ENU$\leftrightarrow$WGS84, HLC monotonicity, LWW partial CRDT merges, TTL expiration pruning \\
 \texttt{fleet-common} & \texttt{security} \& \texttt{auth} (6 tests) & Pluggable ChaCha20 / AES-256-GCM / No-Op suite isolation, AAD binding, \texttt{ReplayGuard}, \texttt{MissionKeyBundle}, pluggable Ed25519 signer/verifier \\
-\texttt{fleet-common} & \texttt{planner}, \texttt{cbba}, \texttt{fusion} (6 tests) & Energy-weighted search, patrol, polygon containment, 2D visibility-graph NFZ detours, CBBA lane healing, inverse-variance track fusion \& \texttt{Provenance} \\
+\texttt{fleet-common} & \texttt{planner}, \texttt{cbba}, \texttt{fusion}, \texttt{emitter} (7) & Search, patrol, polygon math, 2D NFZ detours, CBBA healing, track fusion, 3-drone RF Jammer TDOA multilateration \\
 \texttt{fleet-edge-agent} (9) & \texttt{safety\_guard} (4 tests) & 3D keep-in geofence, dynamic Keep-Out \texttt{GeoShape} polygons, headwind/tailwind $E_{\text{RTB}}$, cold-weather derating \\
 \texttt{fleet-edge-agent} & \texttt{daa}, \texttt{mavlink}, \texttt{nav}, \texttt{mcap} (5 tests) & 3D CPA DAA yield/ignore, PX4/ArduPilot MAVLink v2, GPS-jamming VIO$\rightarrow$TRN failover, MCAP write+read roundtrip \\
-\texttt{fleet-mock-sim} (1) & \texttt{takeoff\_transit\_land\_and\_perch\_...} & Kinematic physics, NaN guard, 0W propulsion perch savings, home-dock auto-recharge \\
+\texttt{fleet-mock-sim} (4) & \texttt{quad}, \texttt{fw}, \texttt{vtol}, \texttt{ugv/usv} & Multirotor perch/recharge, Fixed-Wing non-stall orbit, VTOL hover-to-wing transition, surface-clamped UGV/USV + JSON \texttt{FleetSpec} \\
 \texttt{fleet-net-chaos} (2) & \texttt{airborne\_relay\_...}, \texttt{cellular\_dead\_zone\_...} & 2-hop 85\,m airborne relay BFS bridging, dead-zone \& killed-node exclusion \\
-\texttt{fleet-cot-bridge} (1) & \texttt{generates\_valid\_atak\_cot\_...} & Valid ATAK CoT \texttt{<event>} XML for UAS, ADS-B, and fused tracks \\
+\texttt{fleet-cot-bridge} (2) & \texttt{entity\_to\_cot}, \texttt{parse\_cot\_xml} & Two-way ATAK CoT XML export (UAS/VTOL/FW/UGV/USV/ADS-B/tracks) \& inbound TAK marker parsing \\
 \texttt{fleet-misb-klv} (1) & \texttt{encodes\_and\_verifies\_...\_klv\_packet} & MISB ST 0601.19 Universal Key, BER lengths, scaled WGS84/FOV tags, verified BCC-16 checksum \\
 \texttt{fleet-ota} (2) & \texttt{signs\_verifies...}, \texttt{ab\_slot\_...} & Ed25519+SHA-256 OTA verification, tamper rejection, atomic A/B swap, health confirm \& watchdog rollback \\
 \texttt{fleet-c2-gateway} (7) & \texttt{iso8601}, \texttt{b64}, \texttt{relief}, \texttt{llm}, \texttt{aar}, \texttt{geojson} & UTC timestamps, JPEG thumbnail decode, Zero-Gap Relief, LLM allowlist+JSON parse, AAR HTML, RFC 7946 GeoJSON \\
-\texttt{sdk} + \texttt{perception} (5) & \texttt{test\_sdk} (2) \& \texttt{test\_perception} (3) & Python SDK publishing, WGS84 ray-cast geo-projection, IoU tracking, JPEG thumbnail framing \\
+\texttt{sdk}, \texttt{vision}, \texttt{ros2} (9) & \texttt{sdk} (2), \texttt{vision} (5), \texttt{ros2} (2) & Python SDK, WGS84 ray-cast geo-projection, IoU tracking, NMS, ROS 2 \texttt{NavSatFix} bridge \\
 \bottomrule
 \end{tabularx}
-\caption{Automated verification matrix (39/39 Rust + 5/5 Python passing on CI + ARM64 cross-compile).}
+\caption{Automated verification matrix (44/44 Rust + 9/9 Python passing on CI + ARM64 cross-compile).}
 \label{tab:tests}
 \end{table}
 
 \subsection*{Quick Developer Runbook}
 \begin{lstlisting}
-# 1. Run strict lints, full workspace tests (39 Rust + 5 Python), and docs
+# 1. Run strict lints, full workspace tests (44 Rust + 9 Python), and 50/100-UAS benchmark
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python -m unittest discover -s sdk/python -v
 python -m unittest discover -s perception -p "test_*.py" -v
+python -m unittest discover -s adapters/ros2 -p "test_*.py" -v
+cargo run --release --bin fleet-bench
 
 # 2. Provision an offline 24h Mission Key Bundle (chacha20 | aes256gcm | noop)
 cargo run --bin fleet-keygen -- --mission-id op-alpha --cipher aes256gcm --out logs/mission_keys.json
