@@ -21,7 +21,7 @@ cargo run --release --bin fleet-c2-gateway -- [OPTIONS]
 | `--cipher <SUITE>` | - | `chacha20` | Pluggable AEAD cipher when not using `--keys`: `chacha20`, `aes256gcm`, or `noop` (Type-1/MANET) |
 | `--zenoh-router` | - | `false` | Run Zenoh in router mode so this gateway relays pub/sub across LAN/WAN peers |
 | `--zenoh-listen <EP>` | - | *(auto)* | Repeatable explicit Zenoh listen endpoint (e.g. `tcp/0.0.0.0:7447`) |
-| `--zenoh-connect <EP>` | - | *(auto)* | Repeatable explicit Zenoh connect peer endpoint (e.g. `tcp/192.168.50.44:7447`) |
+| `--zenoh-connect <EP>` | - | *(auto)* | Repeatable explicit Zenoh connect peer endpoint (e.g. `tcp/192.168.1.10:7447`) |
 | `--origin-lat <DEG>` | - | `37.4275` | Shared mission `GeoOrigin` WGS84 latitude (degrees) for local ENU projection |
 | `--origin-lon <DEG>` | - | `-122.1697` | Shared mission `GeoOrigin` WGS84 longitude (degrees) |
 | `--origin-alt <M>` | - | `30.0` | Shared mission `GeoOrigin` AMSL altitude (meters) |
