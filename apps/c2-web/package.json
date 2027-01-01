@@ -16,6 +16,7 @@
     "@deck.gl/mapbox": "^9.1.4",
     "lucide-react": "^0.475.0",
     "maplibre-gl": "^5.1.0",
+    "pmtiles": "^4.5.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

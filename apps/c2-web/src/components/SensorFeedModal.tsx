@@ -17,6 +17,7 @@ interface KlvPacketDto {
 }
 
 interface SensorFeedModalProps {
+  apiBase?: string;
   drone: Entity;
   tracks: Entity[];
   onClose: () => void;
@@ -24,6 +25,7 @@ interface SensorFeedModalProps {
 }
 
 export default function SensorFeedModal({
+  apiBase = '',
   drone,
   tracks,
   onClose,
@@ -40,7 +42,7 @@ export default function SensorFeedModal({
     let active = true;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/interop/klv/${encodeURIComponent(drone.id)}`);
+        const res = await fetch(`${apiBase}/api/interop/klv/${encodeURIComponent(drone.id)}`);
         if (res.ok && active) {
           setKlv(await res.json());
         }
@@ -54,7 +56,7 @@ export default function SensorFeedModal({
       active = false;
       window.clearInterval(timer);
     };
-  }, [drone.id]);
+  }, [apiBase, drone.id]);
 
   // Render live synthetic EO/IR aerial gimbal feed synchronized with drone pose & detected tracks.
   useEffect(() => {

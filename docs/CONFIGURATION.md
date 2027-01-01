@@ -26,6 +26,7 @@ cargo run --release --bin fleet-c2-gateway -- [OPTIONS]
 | `--origin-lon <DEG>` | - | `-122.1697` | Shared mission `GeoOrigin` WGS84 longitude (degrees) |
 | `--origin-alt <M>` | - | `30.0` | Shared mission `GeoOrigin` AMSL altitude (meters) |
 | `--web-dir <DIR>` | - | *(none)* | Serve built React C2 UI (`apps/c2-web/dist`) directly on `/` (single-origin production mode) |
+| `--pmtiles <PATH>` | `OPENFLEET_PMTILES_PATH` | *(none)* | Serve a local `.pmtiles` vector or raster map archive over HTTP Byte-Range (`/api/map/tiles.pmtiles`) for 100% air-gapped offline maps |
 | `--copilot-llm-url <URL>` | `OPENFLEET_COPILOT_LLM_URL` | *(none)* | Optional local OpenAI-compatible chat-completions URL (e.g. Ollama `http://127.0.0.1:11434/v1/chat/completions`) |
 | `--copilot-llm-model <NAME>` | `OPENFLEET_COPILOT_LLM_MODEL` | `qwen2.5:7b-instruct` | Model identifier sent to `--copilot-llm-url` (falls back automatically to deterministic offline engine on timeout) |
 

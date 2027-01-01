@@ -1,5 +1,8 @@
 # Rust
 /target
+apps/c2-desktop/target/
+apps/c2-desktop/gen/
+apps/c2-desktop/binaries/fleet-c2-gateway*
 **/*.rs.bk
 
 # Node / Frontend

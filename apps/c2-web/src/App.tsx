@@ -10,6 +10,8 @@ import {
   FileText,
   History,
   Home,
+  Layers,
+  Monitor,
   Pause,
   Pentagon,
   Plane,
@@ -30,8 +32,10 @@ import {
   Wind,
   ZapOff,
 } from 'lucide-react';
+import DesktopProfileModal from './components/DesktopProfileModal';
 import SensorFeedModal from './components/SensorFeedModal';
-import TacticalMap from './TacticalMap';
+import TacticalMap, { BasemapMode } from './TacticalMap';
+import { DesktopStatus, desktopInvoke, isDesktopRuntime } from './desktop';
 import {
   BEARER_LABELS,
   Entity,
@@ -114,8 +118,23 @@ export default function App() {
   const [copilotInput, setCopilotInput] = useState('');
   const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [apiBase, setApiBase] = useState<string>('');
+  const [desktopReady, setDesktopReady] = useState<boolean>(() => !isDesktopRuntime());
+  const [desktopStatus, setDesktopStatus] = useState<DesktopStatus | null>(null);
+  const [desktopModalOpen, setDesktopModalOpen] = useState(false);
+  const [basemapMode, setBasemapMode] = useState<BasemapMode>('satellite');
+  const [pmtilesUrl, setPmtilesUrl] = useState<string | null>(null);
+  const [pmtilesFile, setPmtilesFile] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const geojsonInputRef = useRef<HTMLInputElement | null>(null);
+
+  const apiUrl = useCallback(
+    (path: string) => {
+      if (path.startsWith('http://') || path.startsWith('https://')) return path;
+      return `${apiBase}${path}`;
+    },
+    [apiBase]
+  );
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -139,23 +158,73 @@ export default function App() {
   const safeFetch = useCallback(
     async (input: string, init?: RequestInit): Promise<Response | null> => {
       try {
-        return await fetch(input, init);
+        return await fetch(apiUrl(input), init);
       } catch {
         notify('Gateway unreachable: check that fleet-c2-gateway is running.');
         return null;
       }
     },
-    [notify]
+    [apiUrl, notify]
   );
 
+  // Discover managed local gateway when running inside OpenFleet Desktop (Tauri v2).
   useEffect(() => {
+    if (!isDesktopRuntime()) return;
+    let active = true;
+    desktopInvoke<DesktopStatus>('desktop_get_status')
+      .then((st) => {
+        if (!active) return;
+        setDesktopStatus(st);
+        setApiBase(st.api_base);
+        setDesktopReady(true);
+      })
+      .catch(() => {
+        if (active) setDesktopReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Discover optional offline PMTiles archive served by the active gateway.
+  useEffect(() => {
+    if (!desktopReady) return;
+    let active = true;
+    fetch(apiUrl('/api/map/config'))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg: { pmtiles_available?: boolean; pmtiles_url?: string | null; pmtiles_file?: string | null } | null) => {
+        if (!active || !cfg) return;
+        if (cfg.pmtiles_available && cfg.pmtiles_url) {
+          const fullUrl = apiBase
+            ? `${apiBase}${cfg.pmtiles_url}`
+            : `${window.location.origin}${cfg.pmtiles_url}`;
+          setPmtilesUrl(fullUrl);
+          setPmtilesFile(cfg.pmtiles_file ?? 'local.pmtiles');
+          setBasemapMode('pmtiles');
+        } else {
+          setPmtilesUrl(null);
+          setPmtilesFile(null);
+        }
+      })
+      .catch(() => {
+        // Offline or gateway starting
+      });
+    return () => {
+      active = false;
+    };
+  }, [apiBase, apiUrl, desktopReady]);
+
+  useEffect(() => {
+    if (!desktopReady) return;
     let ws: WebSocket | null = null;
     let closed = false;
     let reconnectTimer: number | null = null;
 
     const connect = () => {
-      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      ws = new WebSocket(`${proto}://${window.location.host}/ws`);
+      const wsUrl = apiBase
+        ? `${apiBase.replace(/^http/, 'ws')}/ws`
+        : `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws`;
+      ws = new WebSocket(wsUrl);
       ws.onopen = () => setConnected(true);
       ws.onclose = () => {
         setConnected(false);
@@ -194,7 +263,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, []);
+  }, [apiBase, desktopReady]);
 
   useEffect(() => {
     if (!replayActive || !replayPlaying || !replayData || replayData.frames.length === 0) return;
@@ -345,23 +414,23 @@ export default function App() {
   };
 
   const toggleCellular = async () => {
-    const res = await fetch('/api/chaos/cellular', {
+    const res = await safeFetch('/api/chaos/cellular', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: !cellularOn }),
     });
-    if (res.ok) {
+    if (res?.ok) {
       notify(!cellularOn ? 'Cellular restored (LTE/5G active)' : 'CELLULAR BLACKOUT: RF Mesh & Relay mode');
     }
   };
 
   const toggleGpsJamming = async () => {
-    const res = await fetch('/api/chaos/gps-jamming', {
+    const res = await safeFetch('/api/chaos/gps-jamming', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: !gpsJammed }),
     });
-    if (res.ok) {
+    if (res?.ok) {
       notify(
         !gpsJammed
           ? 'GPS JAMMING ACTIVE: NavSupervisor failing over to VIO -> Terrain-Relative Nav'
@@ -371,8 +440,8 @@ export default function App() {
   };
 
   const toggleKillDrone = async (droneId: string) => {
-    const res = await fetch(`/api/chaos/kill/${droneId}`, { method: 'POST' });
-    if (res.ok) {
+    const res = await safeFetch(`/api/chaos/kill/${droneId}`, { method: 'POST' });
+    if (res?.ok) {
       const data = await res.json();
       notify(
         data.killed
@@ -383,8 +452,8 @@ export default function App() {
   };
 
   const toggleRevokeDrone = async (droneId: string) => {
-    const res = await fetch(`/api/security/revoke/${droneId}`, { method: 'POST' });
-    if (res.ok) {
+    const res = await safeFetch(`/api/security/revoke/${droneId}`, { method: 'POST' });
+    if (res?.ok) {
       const data = await res.json();
       notify(
         data.revoked
@@ -395,28 +464,28 @@ export default function App() {
   };
 
   const deployRelay = async () => {
-    const res = await fetch('/api/fleet/deploy-relay', { method: 'POST' });
-    if (res.ok) {
+    const res = await safeFetch('/api/fleet/deploy-relay', { method: 'POST' });
+    if (res?.ok) {
       const data = await res.json();
       notify(`Deploying ${data.relay_drone_id} as 88m Airborne Comms Relay`);
     }
   };
 
   const handoffLease = async () => {
-    const res = await fetch('/api/bases/handoff', {
+    const res = await safeFetch('/api/bases/handoff', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_base_id: nextBase }),
     });
-    if (res.ok) {
+    if (res?.ok) {
       const data = await res.json();
       notify(`Authority Lease #${data.lease_epoch} handed off to ${data.active_base_id.toUpperCase()}`);
     }
   };
 
   const openCotPreview = async () => {
-    const res = await fetch('/api/interop/cot');
-    if (res.ok) {
+    const res = await safeFetch('/api/interop/cot');
+    if (res?.ok) {
       setCotXml(await res.text());
     }
   };
@@ -546,12 +615,12 @@ export default function App() {
   };
 
   const openAarReport = () => {
-    window.open('/api/reports/aar', '_blank', 'noopener,noreferrer');
+    window.open(apiUrl('/api/reports/aar'), '_blank', 'noopener,noreferrer');
     notify('Opened After-Action & FAA Part 108 Compliance Report');
   };
 
   const exportGeoJson = () => {
-    window.open('/api/export/geojson', '_blank', 'noopener,noreferrer');
+    window.open(apiUrl('/api/export/geojson'), '_blank', 'noopener,noreferrer');
     notify('Exported active mission, NFZs & tracks as RFC 7946 GeoJSON');
   };
 
@@ -584,12 +653,12 @@ export default function App() {
     const prompt = (promptText ?? copilotInput).trim();
     if (!prompt) return;
     setCopilotInput(prompt);
-    const res = await fetch('/api/copilot/plan', {
+    const res = await safeFetch('/api/copilot/plan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt }),
     });
-    if (res.ok) {
+    if (res?.ok) {
       const proposal: CopilotProposal = await res.json();
       setCopilotProposal(proposal);
       if (proposal.preview_polygon) {
@@ -601,7 +670,7 @@ export default function App() {
   const approveCopilotProposal = async () => {
     if (!copilotProposal) return;
     for (const act of copilotProposal.actions) {
-      await fetch(act.endpoint, {
+      await safeFetch(act.endpoint, {
         method: act.method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(act.body),
@@ -633,11 +702,29 @@ export default function App() {
     notify('Demo reset: chaos & NFZs cleared, fleet recalled to home docks');
   };
 
+  const cycleBasemap = () => {
+    const order: BasemapMode[] = pmtilesUrl
+      ? ['pmtiles', 'offline_grid', 'satellite']
+      : ['satellite', 'offline_grid'];
+    const idx = order.indexOf(basemapMode);
+    const next = order[(idx + 1) % order.length];
+    setBasemapMode(next);
+    notify(
+      next === 'offline_grid'
+        ? 'Basemap: 100% Air-Gapped Tactical Grid (zero internet requests)'
+        : next === 'pmtiles'
+        ? `Basemap: Local Offline PMTiles (${pmtilesFile ?? 'archive'})`
+        : 'Basemap: Tactical Satellite Imagery'
+    );
+  };
+
   return (
     <div className="c2-root">
       <TacticalMap
         origin={origin}
         baseId={activeBase}
+        basemapMode={basemapMode}
+        pmtilesUrl={pmtilesUrl}
         drones={drones}
         tracks={tracks}
         geoShapes={geoShapes}
@@ -711,6 +798,27 @@ export default function App() {
         </div>
 
         <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+          <button
+            className="btn btn-secondary"
+            onClick={cycleBasemap}
+            title="Cycle Basemap: Satellite / Air-Gapped Offline Grid / Local PMTiles"
+          >
+            <Layers size={14} />{' '}
+            {basemapMode === 'offline_grid'
+              ? 'GRID'
+              : basemapMode === 'pmtiles'
+              ? 'PMTILES'
+              : 'SAT'}
+          </button>
+          {desktopStatus && (
+            <button
+              className="btn btn-secondary"
+              onClick={() => setDesktopModalOpen(true)}
+              title="Switch Simulated Fleet, Live Hardware LAN, Keys, GeoOrigin, or Offline PMTiles"
+            >
+              <Monitor size={14} /> DESKTOP
+            </button>
+          )}
           <button
             className="btn btn-secondary"
             onClick={resetDemo}
@@ -1137,7 +1245,7 @@ export default function App() {
             tracks.map((t) => {
               const thumbVer = snapshot?.thumbnails?.[t.id];
               const thumbUrl = thumbVer
-                ? `/api/entities/${encodeURIComponent(t.id)}/thumbnail?v=${thumbVer}`
+                ? apiUrl(`/api/entities/${encodeURIComponent(t.id)}/thumbnail?v=${thumbVer}`)
                 : null;
               return (
                 <div key={t.id} className="card card-track">
@@ -1264,10 +1372,25 @@ export default function App() {
 
       {sensorFeedDrone && (
         <SensorFeedModal
+          apiBase={apiBase}
           drone={sensorFeedDrone}
           tracks={tracks}
           onClose={() => setSensorFeedDroneId(null)}
           onAssignTracker={assignTracker}
+        />
+      )}
+
+      {desktopModalOpen && desktopStatus && (
+        <DesktopProfileModal
+          status={desktopStatus}
+          onClose={() => setDesktopModalOpen(false)}
+          onApplied={(next) => {
+            setDesktopStatus(next);
+            setApiBase(next.api_base);
+            setTrails({});
+            setSnapshot(null);
+            notify(`Connected to ${next.api_base} (${next.profile.mode.toUpperCase()})`);
+          }}
         />
       )}
 

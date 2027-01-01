@@ -11,7 +11,7 @@ use crate::aar::{build_aar_report, build_replay_response, render_aar_html, Repla
 use anyhow::Result;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -106,15 +106,15 @@ struct Args {
     copilot_llm_model: String,
 
     /// Shared mission GeoOrigin WGS84 latitude (deg) for local ENU projection.
-    #[arg(long, default_value_t = 37.4275)]
+    #[arg(long, default_value_t = 37.4275, allow_hyphen_values = true)]
     origin_lat: f64,
 
     /// Shared mission GeoOrigin WGS84 longitude (deg) for local ENU projection.
-    #[arg(long, default_value_t = -122.1697)]
+    #[arg(long, default_value_t = -122.1697, allow_hyphen_values = true)]
     origin_lon: f64,
 
     /// Shared mission GeoOrigin AMSL altitude (m).
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(long, default_value_t = 30.0, allow_hyphen_values = true)]
     origin_alt: f64,
 
     /// Built-in configurable vehicle fleet preset (`default`, `mixed`, `maritime`).
@@ -124,6 +124,10 @@ struct Args {
     /// Optional JSON fleet configuration file (overrides `--fleet-preset`), e.g. `sim/fleets/mixed_domain.json`.
     #[arg(long)]
     fleet_config: Option<PathBuf>,
+
+    /// Optional local `.pmtiles` archive for 100% air-gapped offline basemaps (`/api/map/tiles.pmtiles`).
+    #[arg(long, env = "OPENFLEET_PMTILES_PATH")]
+    pmtiles: Option<PathBuf>,
 }
 
 struct AppState {
@@ -143,6 +147,7 @@ struct AppState {
     ota_manager: Mutex<AbSlotManager>,
     copilot_llm_url: Option<String>,
     copilot_llm_model: String,
+    pmtiles_path: Option<PathBuf>,
     swarm_stress_count: Mutex<usize>,
     multi_domain_active: Mutex<bool>,
     spawned_agents: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -490,6 +495,129 @@ async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "base_id": base_id,
         "entities": entity_count,
     }))
+}
+
+fn parse_byte_range(range_header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = range_header
+        .strip_prefix("bytes=")?
+        .split(',')
+        .next()?
+        .trim();
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        Some((start, total_len - 1))
+    } else {
+        let start: u64 = start_str.parse().ok()?;
+        if start >= total_len {
+            return None;
+        }
+        let end = if end_str.is_empty() {
+            total_len - 1
+        } else {
+            end_str.parse::<u64>().ok()?.min(total_len - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
+}
+
+async fn get_map_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let available = state.pmtiles_path.as_ref().is_some_and(|p| p.is_file());
+    let file_name = state
+        .pmtiles_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned);
+    Json(serde_json::json!({
+        "pmtiles_available": available,
+        "pmtiles_url": if available { Some("/api/map/tiles.pmtiles") } else { None::<&str> },
+        "pmtiles_file": file_name,
+    }))
+}
+
+async fn get_map_pmtiles(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let Some(path) = state.pmtiles_path.as_ref() else {
+        return (StatusCode::NOT_FOUND, "No local PMTiles archive configured").into_response();
+    };
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return (StatusCode::NOT_FOUND, "PMTiles archive not found on disk").into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to stat PMTiles file",
+        )
+            .into_response();
+    };
+    let total_len = meta.len();
+
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_byte_range(range_val, total_len) else {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
+                Vec::<u8>::new(),
+            )
+                .into_response();
+        };
+        let chunk_len = (end - start + 1).min(8 * 1024 * 1024);
+        let actual_end = start + chunk_len - 1;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Seek failed").into_response();
+        }
+        let mut buf = vec![0u8; chunk_len as usize];
+        if file.read_exact(&mut buf).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Read failed").into_response();
+        }
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{actual_end}/{total_len}"),
+                ),
+                (header::CONTENT_LENGTH, buf.len().to_string()),
+                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            ],
+            buf,
+        )
+            .into_response();
+    }
+
+    // Full download fallback (capped for safety; PMTiles clients always issue Range requests).
+    let read_len = total_len.min(16 * 1024 * 1024) as usize;
+    let mut buf = vec![0u8; read_len];
+    if file.read_exact(&mut buf).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Read failed").into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CONTENT_LENGTH, buf.len().to_string()),
+        ],
+        buf,
+    )
+        .into_response()
 }
 
 async fn get_state(State(state): State<Arc<AppState>>) -> Json<StateSnapshot> {
@@ -2832,6 +2960,7 @@ async fn main() -> Result<()> {
         ota_manager: Mutex::new(AbSlotManager::open("logs/ota_slots", "0.6.0")?),
         copilot_llm_url: args.copilot_llm_url.clone(),
         copilot_llm_model: args.copilot_llm_model.clone(),
+        pmtiles_path: args.pmtiles.clone(),
         swarm_stress_count: Mutex::new(0),
         multi_domain_active: Mutex::new(false),
         spawned_agents: Mutex::new(HashMap::new()),
@@ -3078,6 +3207,8 @@ async fn main() -> Result<()> {
 
     let mut app = Router::new()
         .route("/api/health", get(get_health))
+        .route("/api/map/config", get(get_map_config))
+        .route("/api/map/tiles.pmtiles", get(get_map_pmtiles))
         .route("/api/state", get(get_state))
         .route("/api/entities", get(get_entities_filtered))
         .route("/api/entities/publish", post(post_publish_entity))
@@ -3234,6 +3365,17 @@ mod tests {
         assert_eq!(plan.relief_drone_id, "drone-3");
         assert_eq!(plan.mission_kind, MissionKind::TrackTarget);
         assert_eq!(plan.mission_id, "track-vehicle-1");
+    }
+
+    #[test]
+    fn parse_byte_range_handles_valid_and_invalid_headers() {
+        assert_eq!(parse_byte_range("bytes=0-1023", 4096), Some((0, 1023)));
+        assert_eq!(parse_byte_range("bytes=100-", 250), Some((100, 249)));
+        assert_eq!(parse_byte_range("bytes=-50", 250), Some((200, 249)));
+        assert_eq!(parse_byte_range("bytes=0-9999", 512), Some((0, 511)));
+        assert_eq!(parse_byte_range("bytes=600-700", 512), None);
+        assert_eq!(parse_byte_range("bytes=200-100", 512), None);
+        assert_eq!(parse_byte_range("items=0-10", 512), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Pure_Rust-orange.svg)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/Tests-45_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-48_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![Protocol](https://img.shields.io/badge/Transport-Eclipse_Zenoh_%2B_Protobuf_v3-purple.svg)](proto/fleet-proto/proto/fleet/v1/entity.proto)
 
 OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) platform that turns off-the-shelf PX4/ArduPilot drones into coordinated multi-aircraft fleets capable of operating **with cellular, without cellular (DDIL RF mesh + airborne relay), and under simulated GPS jamming**.
@@ -55,6 +55,11 @@ Open **`http://127.0.0.1:5173/`** and try the live workflows:
 3. Click **Draw No-Fly Zone** on the map (or run the 3rd-party Python SDK script below) to sync a live Keep-Out zone straight into every drone's onboard `SafetyEnergyGuard` and watch aircraft compute automatic 2D visibility-graph detours around it.
 4. Click **Manned Heli (DAA)** to inject a live converging manned helicopter (`MEDEVAC-1`) and watch affected drones execute automated 3D CPA lateral + descent right-of-way yielding, click **EO/IR** (or any drone's video icon) for the live thermal/daylight gimbal HUD synced with **MISB 0601 KLV**, click **Replay** to scrub mission history in 3D or **AAR Report** for a one-click compliance audit, click **GNSS NOMINAL** for simulated GPS jamming (`VIO -> TRN` failover), or click fault/revoke icons on any drone card to trigger **CBBA self-healing**.
 
+### Option C: Native Desktop Command Center (Windows & Linux, Tauri v2)
+Build or download the zero-CLI native desktop app (`apps/c2-desktop/`, bundling `fleet-c2-gateway` + `apps/c2-web` + native connection profile switcher + air-gapped `.pmtiles` map support):
+- Windows: `.msi` / `.exe` installer | Linux: `.AppImage` / `.deb` package
+- Build instructions & prerequisites: [apps/c2-desktop/README.md](apps/c2-desktop/README.md)
+
 ### Inject 3rd-Party Sensors & No-Fly Zones (Python SDK)
 With `fleet-c2-gateway` running, inject an external UTM No-Fly Zone and a crewed ADS-B helicopter (`MEDEVAC-1`) in ~20 lines of zero-dependency Python:
 ```bash
@@ -94,6 +99,7 @@ cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --autopilot 
 - **50/100-Drone Swarm Benchmarks:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (`cargo run --release --bin fleet-bench`)
 - **48-Hour Hardware OEM Integration Guide:** [docs/OEM_INTEGRATION.md](docs/OEM_INTEGRATION.md)
 - **Phase 3 Hardware Bring-Up Guide:** [docs/HARDWARE_BRINGUP.md](docs/HARDWARE_BRINGUP.md)
+- **Native Desktop Command Center (Windows & Linux):** [apps/c2-desktop/README.md](apps/c2-desktop/README.md) (Tauri v2 single installer with managed gateway, session profiles & offline `.pmtiles`)
 - **ROS 2 Multi-Domain Adapter:** [adapters/ros2/README.md](adapters/ros2/README.md)
 - **Wire Protocol Definitions:** [entity.proto](proto/fleet-proto/proto/fleet/v1/entity.proto) and [command.proto](proto/fleet-proto/proto/fleet/v1/command.proto)
 

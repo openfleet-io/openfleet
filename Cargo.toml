@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["apps/c2-desktop"]
 members = [
     "proto/fleet-proto",
     "crates/common",

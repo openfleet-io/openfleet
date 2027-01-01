@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useRef } from 'react';
 import maplibregl from 'maplibre-gl';
+import { PMTiles, Protocol, TileType } from 'pmtiles';
 import { MapboxOverlay } from '@deck.gl/mapbox';
 import { PathLayer, PolygonLayer, ScatterplotLayer, TextLayer } from '@deck.gl/layers';
 import { Entity, FLIGHT_MODE_LABELS, MeshTopology, MissionAreaDto } from './types';
 
+export type BasemapMode = 'satellite' | 'offline_grid' | 'pmtiles';
+
 interface TacticalMapProps {
   origin: [number, number];
   baseId: string;
+  basemapMode: BasemapMode;
+  pmtilesUrl?: string | null;
   drones: Entity[];
   tracks: Entity[];
   geoShapes: Entity[];
@@ -22,6 +27,27 @@ interface TacticalMapProps {
   onMapClick: (lngLat: [number, number]) => void;
   onSelectDrone: (id: string) => void;
 }
+
+let pmtilesProtocolRegistered = false;
+function ensurePmtilesProtocol() {
+  if (pmtilesProtocolRegistered) return;
+  const protocol = new Protocol();
+  maplibregl.addProtocol('pmtiles', protocol.tile);
+  pmtilesProtocolRegistered = true;
+}
+
+const OFFLINE_GRID_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  name: 'OpenFleet Air-Gapped Tactical Grid',
+  sources: {},
+  layers: [
+    {
+      id: 'offline-bg',
+      type: 'background',
+      paint: { 'background-color': '#090e17' },
+    },
+  ],
+};
 
 const DARK_TACTICAL_STYLE: maplibregl.StyleSpecification = {
   version: 8,
@@ -56,6 +82,104 @@ const DARK_TACTICAL_STYLE: maplibregl.StyleSpecification = {
   ],
 };
 
+async function buildPmtilesStyle(pmtilesUrl: string): Promise<maplibregl.StyleSpecification> {
+  const archive = new PMTiles(pmtilesUrl);
+  const header = await archive.getHeader();
+  const isVector = header.tileType === TileType.Mvt;
+
+  if (!isVector) {
+    return {
+      version: 8,
+      name: 'OpenFleet Offline PMTiles Raster',
+      sources: {
+        'local-pmtiles': {
+          type: 'raster',
+          url: `pmtiles://${pmtilesUrl}`,
+          tileSize: 256,
+        },
+      },
+      layers: [
+        { id: 'offline-bg', type: 'background', paint: { 'background-color': '#090e17' } },
+        {
+          id: 'pmtiles-raster',
+          type: 'raster',
+          source: 'local-pmtiles',
+          paint: {
+            'raster-opacity': 0.7,
+            'raster-saturation': -0.45,
+            'raster-brightness-max': 0.65,
+          },
+        },
+      ],
+    };
+  }
+
+  const meta = (await archive.getMetadata()) as { vector_layers?: { id: string }[] } | null;
+  const layerIds = (meta?.vector_layers ?? []).map((l) => l.id);
+  const layers: maplibregl.LayerSpecification[] = [
+    { id: 'offline-bg', type: 'background', paint: { 'background-color': '#090e17' } },
+  ];
+
+  for (const id of layerIds) {
+    const low = id.toLowerCase();
+    if (low.includes('water')) {
+      layers.push({
+        id: `pm-${id}`,
+        type: 'fill',
+        source: 'local-pmtiles',
+        'source-layer': id,
+        paint: { 'fill-color': '#0f2942', 'fill-opacity': 0.85 },
+      });
+    } else if (low.includes('land') || low.includes('earth') || low.includes('park')) {
+      layers.push({
+        id: `pm-${id}`,
+        type: 'fill',
+        source: 'local-pmtiles',
+        'source-layer': id,
+        paint: { 'fill-color': '#111827', 'fill-opacity': 0.7 },
+      });
+    } else if (low.includes('build')) {
+      layers.push({
+        id: `pm-${id}`,
+        type: 'fill',
+        source: 'local-pmtiles',
+        'source-layer': id,
+        paint: { 'fill-color': '#1e293b', 'fill-outline-color': '#334155', 'fill-opacity': 0.75 },
+      });
+    } else if (low.includes('road') || low.includes('transport') || low.includes('boundar')) {
+      layers.push({
+        id: `pm-${id}`,
+        type: 'line',
+        source: 'local-pmtiles',
+        'source-layer': id,
+        paint: { 'line-color': '#334155', 'line-width': 1.2 },
+      });
+    }
+  }
+
+  if (layers.length === 1 && layerIds.length > 0) {
+    layers.push({
+      id: 'pm-fallback-line',
+      type: 'line',
+      source: 'local-pmtiles',
+      'source-layer': layerIds[0],
+      paint: { 'line-color': '#334155', 'line-width': 1 },
+    });
+  }
+
+  return {
+    version: 8,
+    name: 'OpenFleet Offline PMTiles Vector',
+    sources: {
+      'local-pmtiles': {
+        type: 'vector',
+        url: `pmtiles://${pmtilesUrl}`,
+      },
+    },
+    layers,
+  };
+}
+
 function droneColor(mode: number, killed: boolean, disconnected: boolean): [number, number, number, number] {
   if (killed) return [220, 38, 38, 255]; // red failed
   if (disconnected) return [244, 63, 94, 230]; // rose buffering
@@ -83,6 +207,8 @@ function droneColor(mode: number, killed: boolean, disconnected: boolean): [numb
 export default function TacticalMap({
   origin,
   baseId,
+  basemapMode,
+  pmtilesUrl,
   drones,
   tracks,
   geoShapes,
@@ -103,6 +229,7 @@ export default function TacticalMap({
   const overlayRef = useRef<MapboxOverlay | null>(null);
   const onMapClickRef = useRef(onMapClick);
   const initialOriginRef = useRef(origin);
+  const lastOriginRef = useRef<[number, number]>(origin);
 
   useEffect(() => {
     onMapClickRef.current = onMapClick;
@@ -143,6 +270,7 @@ export default function TacticalMap({
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
+    ensurePmtilesProtocol();
     const [initLon, initLat] = initialOriginRef.current;
 
     const map = new maplibregl.Map({
@@ -172,6 +300,39 @@ export default function TacticalMap({
       overlayRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    let cancelled = false;
+
+    if (basemapMode === 'offline_grid') {
+      map.setStyle(OFFLINE_GRID_STYLE);
+    } else if (basemapMode === 'pmtiles' && pmtilesUrl) {
+      buildPmtilesStyle(pmtilesUrl)
+        .then((style) => {
+          if (!cancelled) map.setStyle(style);
+        })
+        .catch(() => {
+          if (!cancelled) map.setStyle(OFFLINE_GRID_STYLE);
+        });
+    } else {
+      map.setStyle(DARK_TACTICAL_STYLE);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [basemapMode, pmtilesUrl]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const [prevLon, prevLat] = lastOriginRef.current;
+    if (Math.hypot(origin[0] - prevLon, origin[1] - prevLat) > 0.005) {
+      lastOriginRef.current = origin;
+      map.flyTo({ center: [origin[0] + 0.0008, origin[1] + 0.0014], zoom: 15.2, duration: 900 });
+    }
+  }, [origin]);
 
   useEffect(() => {
     if (containerRef.current) {
