@@ -22,10 +22,51 @@ use crate::flight_controller::FlightController;
 
 /// PX4 custom main mode ID for OFFBOARD control (PX4 `px4_custom_mode.h`: `PX4_CUSTOM_MAIN_MODE_OFFBOARD = 6`).
 const PX4_MAIN_MODE_OFFBOARD: f32 = 6.0;
-/// ArduCopter custom mode ID for GUIDED control (`COPTER_MODE_GUIDED = 4`).
-const ARDUCOPTER_MODE_GUIDED: f32 = 4.0;
-/// ArduCopter custom mode ID for LAND (`COPTER_MODE_LAND = 9`).
-const ARDUCOPTER_MODE_LAND: f32 = 9.0;
+/// ArduCopter custom mode IDs (`COPTER_MODE_GUIDED = 4`, `COPTER_MODE_LAND = 9`).
+const ARDUCOPTER_MODE_GUIDED: u32 = 4;
+const ARDUCOPTER_MODE_LAND: u32 = 9;
+/// ArduPlane / QuadPlane custom mode IDs (`PLANE_MODE_GUIDED = 15`, `PLANE_MODE_RTL = 11`, `PLANE_MODE_QLAND = 20`).
+const ARDUPLANE_MODE_GUIDED: u32 = 15;
+const ARDUPLANE_MODE_RTL: u32 = 11;
+const ARDUPLANE_MODE_QLAND: u32 = 20;
+/// ArduRover / ArduBoat custom mode IDs (`ROVER_MODE_GUIDED = 15`, `ROVER_MODE_HOLD = 4`).
+const ARDUROVER_MODE_GUIDED: u32 = 15;
+const ARDUROVER_MODE_HOLD: u32 = 4;
+
+/// Maps MAVLink `HEARTBEAT.mavtype` into OpenFleet's composable `VehicleKind`.
+pub fn vehicle_kind_from_mav_type(mavtype: MavType) -> VehicleKind {
+    match mavtype {
+        MavType::MAV_TYPE_FIXED_WING => VehicleKind::FixedWing,
+        MavType::MAV_TYPE_GROUND_ROVER => VehicleKind::Ground,
+        MavType::MAV_TYPE_SURFACE_BOAT => VehicleKind::Maritime,
+        MavType::MAV_TYPE_VTOL_TAILSITTER_DUOROTOR
+        | MavType::MAV_TYPE_VTOL_TAILSITTER_QUADROTOR
+        | MavType::MAV_TYPE_VTOL_TILTROTOR
+        | MavType::MAV_TYPE_VTOL_FIXEDROTOR
+        | MavType::MAV_TYPE_VTOL_TAILSITTER
+        | MavType::MAV_TYPE_VTOL_TILTWING => VehicleKind::Vtol,
+        _ => VehicleKind::Multirotor,
+    }
+}
+
+/// Returns the firmware-accurate ArduPilot `GUIDED` custom mode ID for each vehicle class.
+pub fn ardupilot_guided_mode_id(kind: VehicleKind) -> u32 {
+    match kind {
+        VehicleKind::FixedWing | VehicleKind::Vtol => ARDUPLANE_MODE_GUIDED,
+        VehicleKind::Ground | VehicleKind::Maritime => ARDUROVER_MODE_GUIDED,
+        _ => ARDUCOPTER_MODE_GUIDED,
+    }
+}
+
+/// Returns the firmware-accurate ArduPilot stop/land custom mode ID for each vehicle class.
+pub fn ardupilot_stop_or_land_mode_id(kind: VehicleKind) -> u32 {
+    match kind {
+        VehicleKind::Vtol => ARDUPLANE_MODE_QLAND,
+        VehicleKind::FixedWing => ARDUPLANE_MODE_RTL,
+        VehicleKind::Ground | VehicleKind::Maritime => ARDUROVER_MODE_HOLD,
+        _ => ARDUCOPTER_MODE_LAND,
+    }
+}
 
 /// Target flight-controller autopilot firmware dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +132,7 @@ struct MavTelemetryState {
     heading_deg: f64,
     armed: bool,
     detected_autopilot: Option<AutopilotStack>,
+    detected_vehicle_kind: VehicleKind,
     observed_sysid: Option<u8>,
     custom_mode: u32,
     landed_state: MavLandedState,
@@ -126,6 +168,7 @@ impl Default for MavTelemetryState {
             heading_deg: 0.0,
             armed: false,
             detected_autopilot: None,
+            detected_vehicle_kind: VehicleKind::Multirotor,
             observed_sysid: None,
             custom_mode: 0,
             landed_state: MavLandedState::MAV_LANDED_STATE_UNDEFINED,
@@ -317,10 +360,15 @@ impl MavlinkController {
     async fn ensure_guided_or_offboard(&mut self, seed_target: &LocalEnuPosition) -> Result<()> {
         match self.resolved_autopilot() {
             AutopilotStack::ArduPilot => {
-                // ArduCopter: MAV_MODE_FLAG_CUSTOM_MODE_ENABLED (1) + custom_mode = GUIDED (4)
+                let kind = self
+                    .state
+                    .read()
+                    .map(|s| s.detected_vehicle_kind)
+                    .unwrap_or(VehicleKind::Multirotor);
+                let guided_mode = ardupilot_guided_mode_id(kind) as f32;
                 self.send_command_long(
                     MavCmd::MAV_CMD_DO_SET_MODE,
-                    [1.0, ARDUCOPTER_MODE_GUIDED, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [1.0, guided_mode, 0.0, 0.0, 0.0, 0.0, 0.0],
                 )?;
                 self.offboard_requested = true;
             }
@@ -407,6 +455,7 @@ fn apply_mavlink_message(
             if sender_sysid > 0 {
                 st.observed_sysid = Some(sender_sysid);
             }
+            st.detected_vehicle_kind = vehicle_kind_from_mav_type(hb.mavtype);
             st.armed = hb
                 .base_mode
                 .contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
@@ -558,14 +607,21 @@ impl FlightController for MavlinkController {
 
         match self.resolved_autopilot() {
             AutopilotStack::ArduPilot => {
-                // ArduCopter requires GUIDED mode -> confirmed ARM -> MAV_CMD_NAV_TAKEOFF.
+                // ArduPilot requires GUIDED mode -> confirmed ARM -> MAV_CMD_NAV_TAKEOFF (airborne only).
+                let kind = self
+                    .state
+                    .read()
+                    .map(|s| s.detected_vehicle_kind)
+                    .unwrap_or(VehicleKind::Multirotor);
+                let guided_id = ardupilot_guided_mode_id(kind);
+                let is_surface = matches!(kind, VehicleKind::Ground | VehicleKind::Maritime);
                 let _ = self.request_ardupilot_streams();
                 self.ensure_guided_or_offboard(&target).await?;
                 for i in 0..10 {
                     if self
                         .state
                         .read()
-                        .map(|s| s.custom_mode == 4)
+                        .map(|s| s.custom_mode == guided_id)
                         .unwrap_or(false)
                     {
                         break;
@@ -591,12 +647,18 @@ impl FlightController for MavlinkController {
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                self.send_command_long(
-                    MavCmd::MAV_CMD_NAV_TAKEOFF,
-                    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, target.up_m as f32],
-                )?;
+                if !is_surface {
+                    self.send_command_long(
+                        MavCmd::MAV_CMD_NAV_TAKEOFF,
+                        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, target.up_m as f32],
+                    )?;
+                }
                 if let Ok(mut st) = self.state.write() {
-                    st.mode = FlightMode::Takeoff;
+                    st.mode = if is_surface {
+                        FlightMode::Idle
+                    } else {
+                        FlightMode::Takeoff
+                    };
                 }
             }
             AutopilotStack::Px4 | AutopilotStack::Auto => {
@@ -638,10 +700,19 @@ impl FlightController for MavlinkController {
         }
         self.offboard_requested = false;
         if self.resolved_autopilot() == AutopilotStack::ArduPilot {
+            let kind = self
+                .state
+                .read()
+                .map(|s| s.detected_vehicle_kind)
+                .unwrap_or(VehicleKind::Multirotor);
+            let stop_mode = ardupilot_stop_or_land_mode_id(kind) as f32;
             let _ = self.send_command_long(
                 MavCmd::MAV_CMD_DO_SET_MODE,
-                [1.0, ARDUCOPTER_MODE_LAND, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, stop_mode, 0.0, 0.0, 0.0, 0.0, 0.0],
             );
+            if matches!(kind, VehicleKind::Ground | VehicleKind::Maritime) {
+                return Ok(());
+            }
         }
         self.send_command_long(MavCmd::MAV_CMD_NAV_LAND, [0.0; 7])?;
         Ok(())
@@ -770,10 +841,17 @@ impl FlightController for MavlinkController {
                 },
             },
             capability: VehicleCapability {
-                kind: VehicleKind::Multirotor as i32,
+                kind: st.detected_vehicle_kind as i32,
                 cruise_speed_mps: self.cfg.cruise_speed_mps,
                 optimal_range_speed_mps: self.cfg.cruise_speed_mps * 0.85,
-                max_altitude_m: 120.0,
+                max_altitude_m: if matches!(
+                    st.detected_vehicle_kind,
+                    VehicleKind::Ground | VehicleKind::Maritime
+                ) {
+                    0.0
+                } else {
+                    120.0
+                },
                 battery_capacity_wh: self.cfg.battery_capacity_wh,
                 sensor_hfov_deg: 72.0,
                 sensor_vfov_deg: 45.0,
@@ -948,5 +1026,38 @@ mod tests {
         assert!((guard.pos_enu.up_m - 42.0).abs() < 1e-5);
         assert!((guard.voltage_v - 23.4).abs() < 1e-3);
         assert!((guard.battery_pct - 78.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn detects_ardupilot_fixed_wing_vtol_rover_and_boat_modes_from_heartbeat() {
+        let origin = GeoOrigin::new(37.4275, -122.1697, 30.0);
+        let cases = [
+            (MavType::MAV_TYPE_QUADROTOR, VehicleKind::Multirotor, 4, 9),
+            (MavType::MAV_TYPE_FIXED_WING, VehicleKind::FixedWing, 15, 11),
+            (MavType::MAV_TYPE_VTOL_TILTROTOR, VehicleKind::Vtol, 15, 20),
+            (MavType::MAV_TYPE_GROUND_ROVER, VehicleKind::Ground, 15, 4),
+            (MavType::MAV_TYPE_SURFACE_BOAT, VehicleKind::Maritime, 15, 4),
+        ];
+
+        for (mavtype, expected_kind, expected_guided, expected_stop) in cases {
+            let st = Arc::new(RwLock::new(MavTelemetryState::default()));
+            apply_mavlink_message(
+                &st,
+                origin,
+                5,
+                &MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+                    custom_mode: expected_guided,
+                    mavtype,
+                    autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
+                    base_mode: MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED,
+                    system_status: MavState::MAV_STATE_ACTIVE,
+                    mavlink_version: 3,
+                }),
+            );
+            let detected = st.read().unwrap().detected_vehicle_kind;
+            assert_eq!(detected, expected_kind);
+            assert_eq!(ardupilot_guided_mode_id(detected), expected_guided);
+            assert_eq!(ardupilot_stop_or_land_mode_id(detected), expected_stop);
+        }
     }
 }

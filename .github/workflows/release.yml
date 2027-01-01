@@ -1,0 +1,117 @@
+name: OpenFleet Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.7.0)"
+        required: true
+        default: "v0.7.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-x86_64:
+    name: Build Linux x86_64 Release Tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build x86_64 release binaries
+        run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen --bin fleet-ota-cli --bin fleet-bench
+      - name: Package x86_64 tarball
+        run: |
+          mkdir -p dist-x86_64/bin
+          cp target/release/fleet-c2-gateway target/release/fleet-edge-agent target/release/fleet-keygen target/release/fleet-ota-cli target/release/fleet-bench dist-x86_64/bin/
+          cp -r sim/fleets dist-x86_64/
+          cp LICENSE README.md dist-x86_64/
+          tar -czf openfleet-linux-x86_64.tar.gz -C dist-x86_64 .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openfleet-linux-x86_64
+          path: openfleet-linux-x86_64.tar.gz
+
+  build-aarch64:
+    name: Build Linux ARM64 Edge Tarball (Jetson / RPi5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install aarch64 cross-linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-edge
+      - name: Cross-compile ARM64 edge binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target aarch64-unknown-linux-gnu --bin fleet-edge-agent --bin fleet-ota-cli --bin fleet-keygen
+      - name: Package ARM64 edge tarball
+        run: |
+          mkdir -p dist-aarch64/bin
+          cp target/aarch64-unknown-linux-gnu/release/fleet-edge-agent target/aarch64-unknown-linux-gnu/release/fleet-ota-cli target/aarch64-unknown-linux-gnu/release/fleet-keygen dist-aarch64/bin/
+          cp -r deploy dist-aarch64/
+          cp LICENSE docs/HARDWARE_BRINGUP.md dist-aarch64/
+          tar -czf openfleet-edge-linux-aarch64.tar.gz -C dist-aarch64 .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openfleet-edge-linux-aarch64
+          path: openfleet-edge-linux-aarch64.tar.gz
+
+  build-web:
+    name: Build Tactical C2 Web UI Bundle
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/c2-web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/c2-web/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Package C2 Web UI tarball
+        run: tar -czf ../../openfleet-c2-web-dist.tar.gz dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openfleet-c2-web-dist
+          path: openfleet-c2-web-dist.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release with SHA-256 Checksums
+    needs: [build-x86_64, build-aarch64, build-web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          cp ../docs/TECHNICAL_ARCHITECTURE.pdf ./OpenFleet_Technical_Architecture.pdf
+          sha256sum *.tar.gz *.pdf > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          gh release create "${TAG}" release-assets/* \
+            --title "OpenFleet ${TAG}" \
+            --generate-notes \
+            --verify-tag || gh release upload "${TAG}" release-assets/* --clobber

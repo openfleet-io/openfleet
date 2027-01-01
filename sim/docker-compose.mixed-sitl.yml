@@ -1,0 +1,59 @@
+# Mixed-Type Real Autopilot Firmware SITL Compose (ArduCopter + ArduPlane + ArduRover)
+# Runs 3 heterogeneous real ArduPilot firmware instances simultaneously:
+#   - ArduCopter (Multirotor)  -> TCP 5760, SYSID 1
+#   - ArduPlane  (Fixed-Wing)  -> TCP 5770, SYSID 2
+#   - Rover      (Ground UGV)  -> TCP 5780, SYSID 3
+#
+# Usage:
+#   docker compose -f sim/docker-compose.mixed-sitl.yml up -d
+#   cargo run --bin fleet-keygen -- --mission-id mixed-sitl --out logs/mission_keys.json
+#   cargo run --bin fleet-c2-gateway -- --with-sim false --keys logs/mission_keys.json --zenoh-router --zenoh-listen tcp/0.0.0.0:7447
+#   cargo run --bin fleet-edge-agent -- --drone-id copter-1 --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5760 --keys logs/mission_keys.json --zenoh-connect tcp/127.0.0.1:7447
+#   cargo run --bin fleet-edge-agent -- --drone-id plane-1  --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5770 --keys logs/mission_keys.json --zenoh-connect tcp/127.0.0.1:7447
+#   cargo run --bin fleet-edge-agent -- --drone-id rover-1  --fc mavlink --autopilot ardupilot --mavlink tcpout:127.0.0.1:5780 --keys logs/mission_keys.json --zenoh-connect tcp/127.0.0.1:7447
+
+services:
+  arducopter-sitl:
+    image: radarku/ardupilot-sitl:latest
+    platform: linux/amd64
+    container_name: openfleet-sitl-copter
+    environment:
+      - VEHICLE=ArduCopter
+      - LAT=37.4275
+      - LON=-122.1697
+      - ALT=30
+      - DIR=0
+      - INSTANCE=0
+      - SYSID=1
+    ports:
+      - "0.0.0.0:5760:5760"
+
+  arduplane-sitl:
+    image: radarku/ardupilot-sitl:latest
+    platform: linux/amd64
+    container_name: openfleet-sitl-plane
+    environment:
+      - VEHICLE=ArduPlane
+      - LAT=37.4276
+      - LON=-122.1694
+      - ALT=30
+      - DIR=0
+      - INSTANCE=1
+      - SYSID=2
+    ports:
+      - "0.0.0.0:5770:5770"
+
+  ardurover-sitl:
+    image: radarku/ardupilot-sitl:latest
+    platform: linux/amd64
+    container_name: openfleet-sitl-rover
+    environment:
+      - VEHICLE=Rover
+      - LAT=37.4274
+      - LON=-122.1692
+      - ALT=30
+      - DIR=0
+      - INSTANCE=2
+      - SYSID=3
+    ports:
+      - "0.0.0.0:5780:5780"
