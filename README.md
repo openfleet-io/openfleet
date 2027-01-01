@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/assets/openfleet-avatar-512.png" alt="OpenFleet Logo" width="72" height="72" />
+</p>
+
 # OpenFleet
 
 **Hardware-Agnostic Autonomous ISR Drone Fleet, DDIL Mesh & Offline-First C2 Platform**
