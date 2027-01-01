@@ -6,5 +6,8 @@ license.workspace = true
 description = "Pure-Rust 30-second kinematic multi-drone simulator with wind and energy physics"
 
 [dependencies]
+anyhow.workspace = true
 fleet-common.workspace = true
 fleet-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true

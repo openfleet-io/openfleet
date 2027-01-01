@@ -1,0 +1,10 @@
+{
+  "name": "maritime_coastal",
+  "description": "Coastal ISR & Surface Interdiction: Fixed-Wing + VTOL + 2 Unmanned Surface Vessels (USVs)",
+  "vehicles": [
+    { "id": "fw-coastal-1", "kind": "fixed_wing", "home_east_m": -30.0, "home_north_m": 0.0, "default_alt_m": 100.0, "initial_battery_pct": 95.0 },
+    { "id": "vtol-1", "kind": "vtol", "home_east_m": 0.0, "home_north_m": 0.0, "default_alt_m": 70.0, "initial_battery_pct": 92.0 },
+    { "id": "usv-alpha", "kind": "maritime", "home_east_m": 30.0, "home_north_m": -20.0, "default_alt_m": 0.0, "initial_battery_pct": 96.0 },
+    { "id": "usv-bravo", "kind": "maritime", "home_east_m": 55.0, "home_north_m": -20.0, "default_alt_m": 0.0, "initial_battery_pct": 91.0 }
+  ]
+}

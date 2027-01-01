@@ -1064,8 +1064,11 @@ dependencies = [
 name = "fleet-mock-sim"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "fleet-common",
  "fleet-proto",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

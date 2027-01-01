@@ -38,7 +38,7 @@ use fleet_edge_agent::safety_guard::{
     EnergyGuardConfig, Geofence3d, KeepOutZone, SafetyEnergyGuard,
 };
 use fleet_misb_klv::{entity_to_misb_klv, verify_misb_klv_checksum, MISB_0601_UNIVERSAL_KEY};
-use fleet_mock_sim::MockDroneConfig;
+use fleet_mock_sim::{FleetSpec, MockDroneConfig, SimVehicleKind, SimVehicleSpec};
 use fleet_net_chaos::{compute_mesh_topology, ChaosConfig, MeshTopology};
 use fleet_ota::AbSlotManager;
 use fleet_proto::command_payload::Command;
@@ -46,7 +46,7 @@ use fleet_proto::{
     AirTraffic, AssignMissionCommand, CommandPayload, Entity, FlightMode, FlightStatus, GeoShape,
     GeoShapeKind, HoldCommand, LandCommand, LocalEnuPosition, MissionKind, MissionTask, NavSource,
     PerchAndStareCommand, Pose, PowerMode, PowerState, Provenance, ReturnToBaseCommand, Track,
-    VehicleCapability, VehicleKind, Wgs84Position,
+    VehicleCapability, Wgs84Position,
 };
 use prost::Message;
 use rand::rngs::OsRng;
@@ -116,6 +116,14 @@ struct Args {
     /// Shared mission GeoOrigin AMSL altitude (m).
     #[arg(long, default_value_t = 30.0)]
     origin_alt: f64,
+
+    /// Built-in configurable vehicle fleet preset (`default`, `mixed`, `maritime`).
+    #[arg(long, default_value = "default")]
+    fleet_preset: String,
+
+    /// Optional JSON fleet configuration file (overrides `--fleet-preset`), e.g. `sim/fleets/mixed_domain.json`.
+    #[arg(long)]
+    fleet_config: Option<PathBuf>,
 }
 
 struct AppState {
@@ -137,6 +145,7 @@ struct AppState {
     copilot_llm_model: String,
     swarm_stress_count: Mutex<usize>,
     multi_domain_active: Mutex<bool>,
+    spawned_agents: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +299,67 @@ impl AppState {
         let mut n = self.nonce.lock().unwrap();
         *n += 1;
         *n
+    }
+
+    /// Spawns a real, full-physics autonomous `LiveEdgeAgent` for any configurable vehicle type
+    /// (`multirotor`, `vtol`, `fixed_wing`, `ground`, `maritime`).
+    fn spawn_sim_vehicle(&self, spec: &SimVehicleSpec, track_for_cleanup: bool) {
+        let id = spec.id.clone();
+        let cfg = MockDroneConfig::from_spec(spec, self.origin);
+        let alt = spec.resolved_default_alt_m();
+        let max_alt = if cfg.is_surface() {
+            20.0
+        } else {
+            cfg.max_altitude_m.max(120.0)
+        };
+        let geofence = Geofence3d {
+            max_alt_m: max_alt,
+            ..Geofence3d::default()
+        };
+        let fc = MockSimController::new(cfg);
+        let guard = SafetyEnergyGuard::new(geofence, EnergyGuardConfig::default());
+        let agent = LiveEdgeAgent::new(
+            id.clone(),
+            self.origin,
+            fc,
+            guard,
+            self.session.clone(),
+            Arc::clone(&self.targets),
+            Arc::clone(&self.ddil),
+            alt,
+        );
+        let log_id = id.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(err) = agent.run_forever(0.4, Duration::from_millis(200)).await {
+                warn!(drone = %log_id, %err, "LiveEdgeAgent exited");
+            }
+        });
+        if track_for_cleanup {
+            let mut map = self.spawned_agents.lock().unwrap();
+            if let Some(old) = map.insert(id, handle) {
+                old.abort();
+            }
+        }
+    }
+
+    fn despawn_vehicle(&self, id: &str) -> bool {
+        let existed = self.spawned_agents.lock().unwrap().remove(id);
+        if let Some(handle) = existed {
+            handle.abort();
+            let mut st = self.store.lock().unwrap();
+            if let Some(mut ent) = st.get(id).cloned() {
+                ent.updated_hlc_ms = ent.updated_hlc_ms.max(now_unix_ms()) + 1;
+                ent.expires_at_ms = 1;
+                st.merge(ent);
+            }
+            st.prune_expired(now_unix_ms());
+            if let Ok(mut pos) = self.ddil.live_positions.write() {
+                pos.remove(id);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     async fn send_signed_command(&self, drone_id: &str, payload: CommandPayload) -> Result<()> {
@@ -836,18 +906,25 @@ async fn post_demo_reset(State(state): State<Arc<AppState>>) -> impl IntoRespons
     *state.swarm_stress_count.lock().unwrap() = 0;
     *state.multi_domain_active.lock().unwrap() = false;
 
-    // Purge any transient synthetic swarm / multi-domain / jammer entities cleanly.
+    // Abort and remove any dynamically spawned extra vehicles (Multi-Domain or custom spawned).
+    let dynamic_ids: Vec<String> = state
+        .spawned_agents
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    for did in dynamic_ids {
+        state.despawn_vehicle(&did);
+    }
+
+    // Purge any transient synthetic swarm / jammer entities cleanly.
     {
         let mut st = state.store.lock().unwrap();
         let transient_ids: Vec<String> = st
             .all()
             .into_iter()
-            .filter(|e| {
-                e.id.starts_with("swarm-")
-                    || e.id == "fw-scout-1"
-                    || e.id == "ugv-1"
-                    || e.id == "track-rf-jammer"
-            })
+            .filter(|e| e.id.starts_with("swarm-") || e.id == "track-rf-jammer")
             .map(|e| e.id.clone())
             .collect();
         for tid in transient_ids {
@@ -2196,26 +2273,103 @@ async fn get_misb_klv(
     .into_response()
 }
 
+async fn get_fleet_presets() -> impl IntoResponse {
+    let presets = ["default", "mixed", "maritime"]
+        .into_iter()
+        .filter_map(|name| FleetSpec::preset(name).ok())
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({
+        "presets": presets,
+        "supported_kinds": ["multirotor", "vtol", "fixed_wing", "ground", "maritime"]
+    }))
+}
+
+async fn post_spawn_vehicle(
+    State(state): State<Arc<AppState>>,
+    Json(mut spec): Json<SimVehicleSpec>,
+) -> impl IntoResponse {
+    let clean_id = spec.id.trim().to_lowercase();
+    if clean_id.is_empty() || clean_id.len() > 32 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "vehicle id must be 1..=32 characters",
+        )
+            .into_response();
+    }
+    spec.id = clean_id.clone();
+    state.spawn_sim_vehicle(&spec, true);
+    state.ddil.push_event(format!(
+        "FLEET SPAWN: Launched live {:?} agent {} (alt={:.0}m, batt={:.0}%)",
+        spec.kind,
+        clean_id.to_uppercase(),
+        spec.resolved_default_alt_m(),
+        spec.initial_battery_pct.unwrap_or(95.0)
+    ));
+    state.broadcast_now();
+    Json(serde_json::json!({
+        "ok": true,
+        "id": clean_id,
+        "kind": spec.kind,
+        "default_alt_m": spec.resolved_default_alt_m()
+    }))
+    .into_response()
+}
+
+async fn delete_spawned_vehicle(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let removed = state.despawn_vehicle(&id);
+    if removed {
+        state.ddil.push_event(format!(
+            "FLEET DESPAWN: Removed dynamic vehicle {}",
+            id.to_uppercase()
+        ));
+        state.broadcast_now();
+    }
+    Json(serde_json::json!({ "ok": removed, "id": id }))
+}
+
 async fn post_play_multi_domain(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let now_active = {
         let mut flag = state.multi_domain_active.lock().unwrap();
         *flag = !*flag;
         *flag
     };
+    let multi_specs = [
+        SimVehicleSpec::simple(
+            "fw-scout-1",
+            SimVehicleKind::FixedWing,
+            -45.0,
+            0.0,
+            95.0,
+            95.0,
+        ),
+        SimVehicleSpec::simple("vtol-1", SimVehicleKind::Vtol, -25.0, -15.0, 75.0, 93.0),
+        SimVehicleSpec::simple("ugv-1", SimVehicleKind::Ground, 55.0, 10.0, 0.0, 96.0),
+        SimVehicleSpec::simple("usv-1", SimVehicleKind::Maritime, 75.0, -25.0, 0.0, 94.0),
+    ];
+
     if now_active {
+        for spec in &multi_specs {
+            state.spawn_sim_vehicle(spec, true);
+        }
         state.ddil.push_event(
-            "MULTI-DOMAIN PLAY: Fixed-Wing FW-SCOUT-1 (90m) + Ground Rover UGV-1 (0m) + Quadrotor Overwatch active",
+            "MULTI-DOMAIN PLAY: Spawned live autonomous Fixed-Wing (FW-SCOUT-1), VTOL (VTOL-1), Ground Rover (UGV-1), and Maritime Boat (USV-1)",
         );
     } else {
+        for spec in &multi_specs {
+            state.despawn_vehicle(&spec.id);
+        }
         state
             .ddil
-            .push_event("MULTI-DOMAIN PLAY: Stood down FW-SCOUT-1 & UGV-1");
+            .push_event("MULTI-DOMAIN PLAY: Stood down FW-SCOUT-1, VTOL-1, UGV-1 & USV-1");
     }
     state.broadcast_now();
     Json(serde_json::json!({
         "ok": true,
         "active": now_active,
-        "assets": ["fw-scout-1", "ugv-1"]
+        "assets": ["fw-scout-1", "vtol-1", "ugv-1", "usv-1"]
     }))
 }
 
@@ -2680,6 +2834,7 @@ async fn main() -> Result<()> {
         copilot_llm_model: args.copilot_llm_model.clone(),
         swarm_stress_count: Mutex::new(0),
         multi_domain_active: Mutex::new(false),
+        spawned_agents: Mutex::new(HashMap::new()),
     });
 
     // Background MCAP recorder + AEAD-authenticated Zenoh Entity subscriber with Revocation + Track Fusion!
@@ -2759,113 +2914,6 @@ async fn main() -> Result<()> {
                 }
                 let topo = compute_mesh_topology(origin, &base_id, &base_enu, &positions, &chaos);
                 *topo_state.ddil.topology.write().unwrap() = topo;
-
-                // Update Multi-Domain synthetic Fixed-Wing Scout & Ground UGV Rover when active.
-                if *topo_state.multi_domain_active.lock().unwrap() {
-                    let t_s = tick_count as f64 * 0.2;
-                    let now = now_unix_ms();
-                    let fw_angle = t_s * 0.14;
-                    let fw_enu = LocalEnuPosition {
-                        east_m: 150.0 + 230.0 * fw_angle.cos(),
-                        north_m: 180.0 + 140.0 * fw_angle.sin(),
-                        up_m: 92.0,
-                    };
-                    let fw_hdg = (90.0
-                        - (-230.0 * fw_angle.sin())
-                            .atan2(140.0 * fw_angle.cos())
-                            .to_degrees())
-                    .rem_euclid(360.0);
-                    let fw = Entity {
-                        id: "fw-scout-1".into(),
-                        updated_hlc_ms: now,
-                        updated_hlc_counter: 1,
-                        origin_node_id: "fw-scout-1".into(),
-                        expires_at_ms: now + 4_000,
-                        pose: Some(Pose {
-                            global: Some(origin.enu_to_wgs84(&fw_enu)),
-                            local_enu: Some(fw_enu),
-                            heading_deg: fw_hdg,
-                            position_std_m: 1.5,
-                            nav_source: NavSource::GpsStd as i32,
-                        }),
-                        capability: Some(VehicleCapability {
-                            kind: VehicleKind::FixedWing as i32,
-                            cruise_speed_mps: 24.0,
-                            optimal_range_speed_mps: 20.0,
-                            max_altitude_m: 150.0,
-                            battery_capacity_wh: 420.0,
-                            sensor_hfov_deg: 85.0,
-                            sensor_vfov_deg: 55.0,
-                        }),
-                        power: Some(PowerState {
-                            remaining_wh: 380.0,
-                            battery_pct: 91.0,
-                            time_to_rtb_s: 4200.0,
-                            power_mode: PowerMode::SearchAdaptive as i32,
-                            ..Default::default()
-                        }),
-                        flight_status: Some(FlightStatus {
-                            mode: FlightMode::Search as i32,
-                            armed: true,
-                            geofence_ok: true,
-                            remote_id_ok: true,
-                            status_note: "Fixed-Wing Wide-Area ISR".into(),
-                        }),
-                        ..Default::default()
-                    };
-
-                    let ugv_phase = (t_s * 0.08).sin();
-                    let ugv_enu = LocalEnuPosition {
-                        east_m: 120.0 + 95.0 * ugv_phase,
-                        north_m: 115.0 + 50.0 * (t_s * 0.05).cos(),
-                        up_m: 0.0,
-                    };
-                    let ugv = Entity {
-                        id: "ugv-1".into(),
-                        updated_hlc_ms: now,
-                        updated_hlc_counter: 1,
-                        origin_node_id: "ugv-1".into(),
-                        expires_at_ms: now + 4_000,
-                        pose: Some(Pose {
-                            global: Some(origin.enu_to_wgs84(&ugv_enu)),
-                            local_enu: Some(ugv_enu),
-                            heading_deg: if (t_s * 0.08).cos() >= 0.0 {
-                                90.0
-                            } else {
-                                270.0
-                            },
-                            position_std_m: 0.8,
-                            nav_source: NavSource::GpsRtk as i32,
-                        }),
-                        capability: Some(VehicleCapability {
-                            kind: VehicleKind::Ground as i32,
-                            cruise_speed_mps: 8.0,
-                            optimal_range_speed_mps: 6.0,
-                            max_altitude_m: 0.0,
-                            battery_capacity_wh: 600.0,
-                            sensor_hfov_deg: 90.0,
-                            sensor_vfov_deg: 60.0,
-                        }),
-                        power: Some(PowerState {
-                            remaining_wh: 560.0,
-                            battery_pct: 94.0,
-                            time_to_rtb_s: 14400.0,
-                            power_mode: PowerMode::Normal as i32,
-                            ..Default::default()
-                        }),
-                        flight_status: Some(FlightStatus {
-                            mode: FlightMode::Patrol as i32,
-                            armed: true,
-                            geofence_ok: true,
-                            remote_id_ok: true,
-                            status_note: "UGV Ground Intercept (ROS 2)".into(),
-                        }),
-                        ..Default::default()
-                    };
-                    let mut st = topo_state.store.lock().unwrap();
-                    st.merge(fw);
-                    st.merge(ugv);
-                }
 
                 // Update 50-Drone Swarm Scale Mode agents when enabled.
                 let swarm_extra = *topo_state.swarm_stress_count.lock().unwrap();
@@ -2996,7 +3044,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Optionally spawn 4 autonomous simulated drones + moving ground targets.
+    // Optionally spawn configurable multi-type autonomous fleet + moving ground targets.
     if args.with_sim {
         let target_world = Arc::clone(&targets);
         tokio::spawn(async move {
@@ -3011,72 +3059,21 @@ async fn main() -> Result<()> {
             }
         });
 
-        let home_pads = [
-            (
-                "drone-1",
-                LocalEnuPosition {
-                    east_m: -20.0,
-                    north_m: 0.0,
-                    up_m: 0.0,
-                },
-                35.0,
-                96.0,
-            ),
-            (
-                "drone-2",
-                LocalEnuPosition {
-                    east_m: 0.0,
-                    north_m: 0.0,
-                    up_m: 0.0,
-                },
-                45.0,
-                88.0,
-            ),
-            (
-                "drone-3",
-                LocalEnuPosition {
-                    east_m: 20.0,
-                    north_m: 0.0,
-                    up_m: 0.0,
-                },
-                55.0,
-                82.0,
-            ),
-            (
-                "drone-4",
-                LocalEnuPosition {
-                    east_m: 40.0,
-                    north_m: 0.0,
-                    up_m: 0.0,
-                },
-                65.0,
-                94.0,
-            ),
-        ];
+        let fleet_spec = if let Some(cfg_path) = &args.fleet_config {
+            info!(path = %cfg_path.display(), "Loading custom JSON fleet configuration");
+            FleetSpec::load_from_file(cfg_path)?
+        } else {
+            FleetSpec::preset(&args.fleet_preset)?
+        };
 
-        for (id, home, alt, batt) in home_pads {
-            let mut cfg = MockDroneConfig::default_for(id, home);
-            cfg.origin = origin;
-            cfg.initial_battery_pct = batt;
-            let fc = MockSimController::new(cfg);
-            let guard = SafetyEnergyGuard::new(Geofence3d::default(), EnergyGuardConfig::default());
-            let agent = LiveEdgeAgent::new(
-                id,
-                origin,
-                fc,
-                guard,
-                session.clone(),
-                Arc::clone(&targets),
-                Arc::clone(&ddil),
-                alt,
-            );
-            tokio::spawn(async move {
-                if let Err(err) = agent.run_forever(0.4, Duration::from_millis(200)).await {
-                    warn!(drone = id, %err, "LiveEdgeAgent exited");
-                }
-            });
+        for spec in &fleet_spec.vehicles {
+            state.spawn_sim_vehicle(spec, false);
         }
-        info!("Spawned 4 DDIL-capable EdgeAgents + 2 moving ground ISR targets");
+        info!(
+            preset = %fleet_spec.name,
+            count = fleet_spec.vehicles.len(),
+            "Spawned configurable multi-type DDIL EdgeAgents + 2 moving ground ISR targets"
+        );
     }
 
     let mut app = Router::new()
@@ -3109,6 +3106,9 @@ async fn main() -> Result<()> {
             post(post_security_revoke),
         )
         .route("/api/fleet/deploy-relay", post(post_deploy_relay))
+        .route("/api/fleet/presets", get(get_fleet_presets))
+        .route("/api/fleet/spawn", post(post_spawn_vehicle))
+        .route("/api/fleet/spawn/{id}", delete(delete_spawned_vehicle))
         .route("/api/bases/handoff", post(post_lease_handoff))
         .route("/api/demo/reset", post(post_demo_reset))
         .route("/api/copilot/plan", post(post_copilot_plan))

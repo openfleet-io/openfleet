@@ -32,8 +32,10 @@ pub fn entity_to_cot_xml(entity: &Entity, now_iso: &str, stale_iso: &str) -> Opt
             .unwrap_or_else(|| "?".into());
         let kind = entity.capability.as_ref().map(|c| c.kind).unwrap_or(1);
         let (cot_code, label) = match kind {
+            2 => ("a-f-A-M-H-Q", "OpenFleet VTOL"),
             3 => ("a-f-A-M-F-Q", "OpenFleet Fixed-Wing"),
             4 => ("a-f-G-E-V-U", "OpenFleet UGV Rover"),
+            5 => ("a-f-S-X-M", "OpenFleet Maritime USV"),
             _ => ("a-f-A-M-H-Q", "OpenFleet UAS"),
         };
         let remarks = format!("{label} | batt={batt} | alt={:.0}m", global.alt_rel_m);

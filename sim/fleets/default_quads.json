@@ -1,0 +1,10 @@
+{
+  "name": "default_quads",
+  "description": "4 homogeneous ISR multirotors on staggered deconflicted altitudes",
+  "vehicles": [
+    { "id": "drone-1", "kind": "multirotor", "home_east_m": -20.0, "home_north_m": 0.0, "default_alt_m": 35.0, "initial_battery_pct": 96.0 },
+    { "id": "drone-2", "kind": "multirotor", "home_east_m": 0.0, "home_north_m": 0.0, "default_alt_m": 45.0, "initial_battery_pct": 88.0 },
+    { "id": "drone-3", "kind": "multirotor", "home_east_m": 20.0, "home_north_m": 0.0, "default_alt_m": 55.0, "initial_battery_pct": 82.0 },
+    { "id": "drone-4", "kind": "multirotor", "home_east_m": 40.0, "home_north_m": 0.0, "default_alt_m": 65.0, "initial_battery_pct": 94.0 }
+  ]
+}

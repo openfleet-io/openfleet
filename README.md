@@ -4,7 +4,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Pure_Rust-orange.svg)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/Tests-41_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-44_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![Protocol](https://img.shields.io/badge/Transport-Eclipse_Zenoh_%2B_Protobuf_v3-purple.svg)](proto/fleet-proto/proto/fleet/v1/entity.proto)
 
 OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) platform that turns off-the-shelf PX4/ArduPilot drones into coordinated multi-aircraft fleets capable of operating **with cellular, without cellular (DDIL RF mesh + airborne relay), and under simulated GPS jamming**.
@@ -74,8 +74,8 @@ cargo run --release --bin fleet-bench
 # Provision a 24h offline Mission Key Bundle (supports --cipher chacha20 | aes256gcm | noop)
 cargo run --bin fleet-keygen -- --mission-id op-alpha --cipher aes256gcm --out logs/mission_keys.json
 
-# Launch single-origin gateway (serves built React UI + 4 simulated DDIL drones with auto-recharge)
-cargo run --bin fleet-c2-gateway -- --bind 127.0.0.1:8080 --cipher aes256gcm --with-sim true --web-dir apps/c2-web/dist
+# Launch single-origin gateway with a configurable multi-type fleet (--fleet-preset default|mixed|maritime or --fleet-config)
+cargo run --bin fleet-c2-gateway -- --bind 127.0.0.1:8080 --cipher aes256gcm --with-sim true --fleet-config sim/fleets/mixed_domain.json --web-dir apps/c2-web/dist
 
 # Fly real multi-drone ArduCopter SITL (2 containers on TCP 5760/5770) with explicit Zenoh router peering
 docker compose -f sim/docker-compose.sitl.yml up -d

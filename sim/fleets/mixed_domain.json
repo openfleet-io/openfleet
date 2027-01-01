@@ -1,0 +1,12 @@
+{
+  "name": "mixed_domain",
+  "description": "Heterogeneous Air + Ground + Maritime autonomous fleet (Fixed-Wing, VTOL, Quadrotors, Ground UGV, Maritime USV)",
+  "vehicles": [
+    { "id": "fw-scout-1", "kind": "fixed_wing", "home_east_m": -45.0, "home_north_m": 0.0, "default_alt_m": 95.0, "initial_battery_pct": 95.0, "cruise_speed_mps": 24.0 },
+    { "id": "vtol-1", "kind": "vtol", "home_east_m": -20.0, "home_north_m": 0.0, "default_alt_m": 75.0, "initial_battery_pct": 93.0, "cruise_speed_mps": 22.0 },
+    { "id": "drone-1", "kind": "multirotor", "home_east_m": 0.0, "home_north_m": 0.0, "default_alt_m": 40.0, "initial_battery_pct": 96.0 },
+    { "id": "drone-2", "kind": "multirotor", "home_east_m": 20.0, "home_north_m": 0.0, "default_alt_m": 55.0, "initial_battery_pct": 89.0 },
+    { "id": "ugv-1", "kind": "ground", "home_east_m": 45.0, "home_north_m": 10.0, "default_alt_m": 0.0, "initial_battery_pct": 96.0, "cruise_speed_mps": 8.0 },
+    { "id": "usv-1", "kind": "maritime", "home_east_m": 70.0, "home_north_m": -25.0, "default_alt_m": 0.0, "initial_battery_pct": 94.0, "cruise_speed_mps": 10.0 }
+  ]
+}

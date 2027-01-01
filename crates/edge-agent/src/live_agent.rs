@@ -336,17 +336,24 @@ impl<F: FlightController> LiveEdgeAgent<F> {
             return Ok(());
         };
 
+        let is_surface = self.is_surface_vehicle();
         match cmd {
             Command::Arm(a) => {
                 self.fc.arm(a.arm).await?;
             }
             Command::Takeoff(t) => {
-                self.fc.takeoff(t.target_alt_rel_m.max(10.0)).await?;
+                if is_surface {
+                    self.fc.arm(true).await?;
+                } else {
+                    self.fc.takeoff(t.target_alt_rel_m.max(10.0)).await?;
+                }
                 self.behavior = ActiveBehavior::Hold;
             }
             Command::AssignMission(m) => {
                 if let Some(task) = m.task {
-                    let alt = if task.assigned_altitude_m >= 10.0 {
+                    let alt = if is_surface {
+                        0.0
+                    } else if task.assigned_altitude_m >= 10.0 {
                         task.assigned_altitude_m
                     } else {
                         self.default_alt_m
@@ -354,7 +361,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                     if task.kind == MissionKind::TrackTarget as i32 {
                         let target_id = task.mission_id.clone();
                         info!(drone = %self.drone_id, target = %target_id, alt, "Assigned active target tracking");
-                        if self.fc.pos_enu().up_m < 8.0 {
+                        if !is_surface && self.fc.pos_enu().up_m < 8.0 {
                             self.fc.takeoff(alt).await?;
                         }
                         self.behavior = ActiveBehavior::TrackTarget {
@@ -363,8 +370,8 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                             orbit_angle_rad: 0.0,
                         };
                     } else if task.kind == MissionKind::CommsRelay as i32 {
-                        info!(drone = %self.drone_id, alt, "Deploying as Airborne Comms Relay");
-                        if self.fc.pos_enu().up_m < 8.0 {
+                        info!(drone = %self.drone_id, alt, "Deploying as Comms Relay");
+                        if !is_surface && self.fc.pos_enu().up_m < 8.0 {
                             self.fc.takeoff(alt).await?;
                         }
                         self.behavior = ActiveBehavior::CommsRelay { relay_alt_m: alt };
@@ -376,7 +383,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                             alt,
                             "Accepted signed mission assignment"
                         );
-                        if self.fc.pos_enu().up_m < 8.0 {
+                        if !is_surface && self.fc.pos_enu().up_m < 8.0 {
                             self.fc.takeoff(alt).await?;
                             self.behavior = ActiveBehavior::TakeoffThenMission { task };
                         } else {
@@ -502,7 +509,23 @@ impl<F: FlightController> LiveEdgeAgent<F> {
         }
     }
 
+    fn is_surface_vehicle(&self) -> bool {
+        let k = self.fc.snapshot(true, 0.0, 0.0).capability.kind;
+        k == 4 || k == 5
+    }
+
+    fn nominal_speed_mps(&self) -> f64 {
+        let cap = self.fc.snapshot(true, 0.0, 0.0).capability;
+        if cap.cruise_speed_mps >= 2.0 {
+            cap.cruise_speed_mps
+        } else {
+            11.0
+        }
+    }
+
     async fn dispatch_next_waypoint(&mut self) -> Result<()> {
+        let is_surface = self.is_surface_vehicle();
+        let speed_mps = self.nominal_speed_mps();
         let mut attempts = 0usize;
         loop {
             let (next, max_attempts) = match &mut self.behavior {
@@ -520,7 +543,9 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                     }
                     let wgs = &task.waypoints[*wp_idx];
                     let mut enu = self.origin.wgs84_to_enu(wgs);
-                    if enu.up_m < 5.0 {
+                    if is_surface {
+                        enu.up_m = 0.0;
+                    } else if enu.up_m < 5.0 {
                         enu.up_m = task.assigned_altitude_m.max(self.default_alt_m);
                     }
                     let kind = task.kind;
@@ -544,7 +569,6 @@ impl<F: FlightController> LiveEdgeAgent<F> {
                 ));
                 attempts += 1;
                 if attempts >= max_attempts {
-                    // Every remaining waypoint is blocked by Keep-Out zones -> hold safely.
                     let pos = self.fc.pos_enu();
                     self.fc
                         .goto_enu(pos, 1.0, FlightMode::Idle, PowerMode::Normal)
@@ -560,7 +584,7 @@ impl<F: FlightController> LiveEdgeAgent<F> {
             } else {
                 FlightMode::Search
             };
-            self.command_safe_goto(enu, 11.0, mode, PowerMode::SearchAdaptive)
+            self.command_safe_goto(enu, speed_mps, mode, PowerMode::SearchAdaptive)
                 .await?;
             return Ok(());
         }

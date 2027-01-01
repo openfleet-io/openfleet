@@ -235,3 +235,11 @@ export const TASK_STATE_LABELS: Record<number, string> = {
   6: 'FAILED',
   7: 'CANCELLED',
 };
+
+export const VEHICLE_KIND_LABELS: Record<number, string> = {
+  1: 'QUAD',
+  2: 'VTOL',
+  3: 'FW',
+  4: 'UGV',
+  5: 'USV',
+};

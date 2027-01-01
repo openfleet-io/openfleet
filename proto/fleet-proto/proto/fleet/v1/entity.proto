@@ -75,6 +75,7 @@ enum VehicleKind {
   VEHICLE_KIND_VTOL = 2;
   VEHICLE_KIND_FIXED_WING = 3;
   VEHICLE_KIND_GROUND = 4;
+  VEHICLE_KIND_MARITIME = 5;
 }
 
 message VehicleCapability {

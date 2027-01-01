@@ -14,6 +14,7 @@ import {
   Pentagon,
   Plane,
   Play,
+  Plus,
   Radio,
   RotateCcw,
   Satellite,
@@ -39,6 +40,7 @@ import {
   POWER_MODE_LABELS,
   StateSnapshot,
   TASK_STATE_LABELS,
+  VEHICLE_KIND_LABELS,
 } from './types';
 
 const DEFAULT_ORIGIN: [number, number] = [-122.1697, 37.4275];
@@ -103,6 +105,12 @@ export default function App() {
   const [replayPlaying, setReplayPlaying] = useState(false);
   const [replaySpeed, setReplaySpeed] = useState<1 | 4 | 10>(4);
   const [previewThumb, setPreviewThumb] = useState<{ id: string; label: string; src: string } | null>(null);
+  const [spawnModalOpen, setSpawnModalOpen] = useState(false);
+  const [spawnKind, setSpawnKind] = useState<'multirotor' | 'vtol' | 'fixed_wing' | 'ground' | 'maritime'>('vtol');
+  const [spawnId, setSpawnId] = useState('vtol-1');
+  const [spawnAlt, setSpawnAlt] = useState(75);
+  const [spawnSpeed, setSpawnSpeed] = useState(22);
+  const [spawnBattery, setSpawnBattery] = useState(95);
   const [copilotInput, setCopilotInput] = useState('');
   const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -433,9 +441,50 @@ export default function App() {
     const data = await res.json();
     notify(
       data.active
-        ? 'Multi-Domain Active: Fixed-Wing FW-SCOUT-1 (90m) + Ground Rover UGV-1 (0m)'
-        : 'Multi-Domain assets stood down'
+        ? 'Multi-Domain Active: Real Fixed-Wing, VTOL, Ground UGV & Maritime USV agents live'
+        : 'Multi-Domain vehicles stood down'
     );
+  };
+
+  const applySpawnKindDefaults = (
+    kind: 'multirotor' | 'vtol' | 'fixed_wing' | 'ground' | 'maritime'
+  ) => {
+    setSpawnKind(kind);
+    const defaults: Record<typeof kind, { prefix: string; alt: number; speed: number }> = {
+      multirotor: { prefix: 'quad', alt: 45, speed: 12 },
+      vtol: { prefix: 'vtol', alt: 75, speed: 22 },
+      fixed_wing: { prefix: 'fw', alt: 95, speed: 24 },
+      ground: { prefix: 'ugv', alt: 0, speed: 8 },
+      maritime: { prefix: 'usv', alt: 0, speed: 10 },
+    };
+    const d = defaults[kind];
+    setSpawnId(`${d.prefix}-${drones.length + 1}`);
+    setSpawnAlt(d.alt);
+    setSpawnSpeed(d.speed);
+  };
+
+  const submitSpawnVehicle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await safeFetch('/api/fleet/spawn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: spawnId.trim(),
+        kind: spawnKind,
+        home_east_m: (drones.length - 2) * 18,
+        home_north_m: spawnKind === 'maritime' ? -25 : 0,
+        default_alt_m: spawnKind === 'ground' || spawnKind === 'maritime' ? 0 : spawnAlt,
+        cruise_speed_mps: spawnSpeed,
+        initial_battery_pct: spawnBattery,
+      }),
+    });
+    if (res?.ok) {
+      const data = await res.json();
+      notify(`Spawned autonomous ${spawnKind.toUpperCase()} agent: ${data.id.toUpperCase()}`);
+      setSpawnModalOpen(false);
+    } else if (res) {
+      notify(`Spawn failed: ${await res.text()}`);
+    }
   };
 
   const triangulateJammer = async () => {
@@ -679,7 +728,16 @@ export default function App() {
       <aside className="panel panel-left">
         <div className="panel-header">
           <span>FLEET ROSTER ({drones.length})</span>
-          <span className="muted">DDIL + CBBA</span>
+          <button
+            className="btn btn-compact"
+            title="Spawn a configurable autonomous Multirotor, VTOL, Fixed-Wing, Ground UGV, or Maritime USV"
+            onClick={() => {
+              applySpawnKindDefaults(spawnKind);
+              setSpawnModalOpen(true);
+            }}
+          >
+            <Plus size={11} /> Vehicle
+          </button>
         </div>
         <div className="panel-scroll">
           {drones.map((d) => {
@@ -690,6 +748,8 @@ export default function App() {
             const pMode = POWER_MODE_LABELS[d.power?.power_mode ?? 1] ?? 'NORMAL';
             const navSrc = d.pose?.nav_source ?? 2;
             const navLabel = NAV_SOURCE_LABELS[navSrc] ?? 'GPS';
+            const kindNum = Number(d.capability?.kind ?? 1);
+            const kindLabel = VEHICLE_KIND_LABELS[kindNum] ?? 'QUAD';
             const killed = killedDrones.includes(d.id);
             const revoked = revokedDrones.includes(d.id);
             const nodeConn = snapshot?.topology?.nodes?.[d.id];
@@ -704,7 +764,10 @@ export default function App() {
                 onClick={() => setSelectedDroneId(d.id)}
               >
                 <div className="card-row">
-                  <strong className="mono">{d.id.toUpperCase()}</strong>
+                  <strong className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    {d.id.toUpperCase()}
+                    <span className={`kind-badge kind-${kindNum}`}>{kindLabel}</span>
+                  </strong>
                   <div className="badge-row">
                     <span className={`nav-badge nav-${navSrc}`}>{navLabel}</span>
                     <span className={`bearer-badge bearer-${revoked || killed ? 5 : bearer}`}>
@@ -1206,6 +1269,100 @@ export default function App() {
           onClose={() => setSensorFeedDroneId(null)}
           onAssignTracker={assignTracker}
         />
+      )}
+
+      {spawnModalOpen && (
+        <div className="modal-backdrop" onClick={() => setSpawnModalOpen(false)}>
+          <div className="modal-card modal-spawn" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header" style={{ marginBottom: 12 }}>
+              <span>SPAWN CONFIGURABLE AUTONOMOUS VEHICLE</span>
+              <button className="btn btn-compact" onClick={() => setSpawnModalOpen(false)}>
+                Close
+              </button>
+            </div>
+            <form onSubmit={submitSpawnVehicle} className="spawn-form">
+              <div className="spawn-kind-grid">
+                {(
+                  [
+                    ['multirotor', 'Multirotor (Quad)'],
+                    ['vtol', 'VTOL Hybrid'],
+                    ['fixed_wing', 'Fixed-Wing ISR'],
+                    ['ground', 'Ground UGV'],
+                    ['maritime', 'Maritime USV'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`btn ${spawnKind === k ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => applySpawnKindDefaults(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="spawn-fields">
+                <label>
+                  <span>Vehicle ID</span>
+                  <input
+                    id="spawn-vehicle-id"
+                    name="spawnVehicleId"
+                    type="text"
+                    className="sensor-url-input mono"
+                    value={spawnId}
+                    onChange={(e) => setSpawnId(e.target.value)}
+                    required
+                  />
+                </label>
+                <label>
+                  <span>Cruise Speed (m/s)</span>
+                  <input
+                    id="spawn-vehicle-speed"
+                    name="spawnVehicleSpeed"
+                    type="number"
+                    min={2}
+                    max={45}
+                    className="sensor-url-input mono"
+                    value={spawnSpeed}
+                    onChange={(e) => setSpawnSpeed(Number(e.target.value))}
+                  />
+                </label>
+                <label>
+                  <span>Default Alt AGL (m)</span>
+                  <input
+                    id="spawn-vehicle-alt"
+                    name="spawnVehicleAlt"
+                    type="number"
+                    min={0}
+                    max={150}
+                    disabled={spawnKind === 'ground' || spawnKind === 'maritime'}
+                    className="sensor-url-input mono"
+                    value={spawnKind === 'ground' || spawnKind === 'maritime' ? 0 : spawnAlt}
+                    onChange={(e) => setSpawnAlt(Number(e.target.value))}
+                  />
+                </label>
+                <label>
+                  <span>Initial Battery (%)</span>
+                  <input
+                    id="spawn-vehicle-batt"
+                    name="spawnVehicleBatt"
+                    type="number"
+                    min={20}
+                    max={100}
+                    className="sensor-url-input mono"
+                    value={spawnBattery}
+                    onChange={(e) => setSpawnBattery(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+              <div className="draw-row" style={{ marginTop: 12 }}>
+                <button type="submit" className="btn btn-primary full-width">
+                  <Plus size={13} /> Spawn Live Autonomous Agent
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Bottom-Center Offline C2 Mission Copilot + Replay Timeline Bar */}
