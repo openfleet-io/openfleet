@@ -9,6 +9,7 @@ members = [
     "crates/c2-gateway",
     "extensions/cot-bridge",
     "extensions/misb-klv",
+    "extensions/fleet-ota",
 ]
 
 [workspace.package]
@@ -23,7 +24,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
 chacha20poly1305 = "0.10"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 mavlink = { version = "0.21", default-features = false, features = ["std", "transport-udp", "transport-tcp", "dialect-common"] }
@@ -49,3 +50,4 @@ fleet-net-chaos = { path = "crates/net-chaos" }
 fleet-edge-agent = { path = "crates/edge-agent" }
 fleet-cot-bridge = { path = "extensions/cot-bridge" }
 fleet-misb-klv = { path = "extensions/misb-klv" }
+fleet-ota = { path = "extensions/fleet-ota" }

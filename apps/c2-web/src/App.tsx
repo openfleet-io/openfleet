@@ -6,6 +6,8 @@ import {
   Crosshair,
   Eye,
   FileCode2,
+  FileText,
+  History,
   Home,
   Pause,
   Pentagon,
@@ -19,11 +21,13 @@ import {
   ShieldOff,
   Sparkles,
   Trash2,
+  Video,
   Wifi,
   WifiOff,
   Wind,
   ZapOff,
 } from 'lucide-react';
+import SensorFeedModal from './components/SensorFeedModal';
 import TacticalMap from './TacticalMap';
 import {
   BEARER_LABELS,
@@ -53,10 +57,32 @@ interface CopilotAction {
 }
 
 interface CopilotProposal {
+  engine?: string;
   summary: string;
   safety_note: string;
   preview_polygon?: [number, number][] | null;
   actions: CopilotAction[];
+}
+
+interface ReplayFrameDto {
+  ts_ms: number;
+  entities: Entity[];
+  events_count: number;
+}
+
+interface ReplayMilestoneDto {
+  ts_ms: number;
+  frame_idx: number;
+  kind: string;
+  label: string;
+}
+
+interface ReplayResponseDto {
+  total_frames: number;
+  started_at_ms: number;
+  latest_at_ms: number;
+  frames: ReplayFrameDto[];
+  milestones: ReplayMilestoneDto[];
 }
 
 export default function App() {
@@ -68,6 +94,12 @@ export default function App() {
   const [selectedDroneId, setSelectedDroneId] = useState<string | null>(null);
   const [cotXml, setCotXml] = useState<string | null>(null);
   const [klvJson, setKlvJson] = useState<string | null>(null);
+  const [sensorFeedDroneId, setSensorFeedDroneId] = useState<string | null>(null);
+  const [replayActive, setReplayActive] = useState(false);
+  const [replayData, setReplayData] = useState<ReplayResponseDto | null>(null);
+  const [replayIdx, setReplayIdx] = useState(0);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState<1 | 4 | 10>(4);
   const [previewThumb, setPreviewThumb] = useState<{ id: string; label: string; src: string } | null>(null);
   const [copilotInput, setCopilotInput] = useState('');
   const [copilotProposal, setCopilotProposal] = useState<CopilotProposal | null>(null);
@@ -153,27 +185,54 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!replayActive || !replayPlaying || !replayData || replayData.frames.length === 0) return;
+    const ms = Math.max(80, Math.round(1000 / replaySpeed));
+    const timer = window.setInterval(() => {
+      setReplayIdx((prev) => {
+        if (prev + 1 >= replayData.frames.length) {
+          setReplayPlaying(false);
+          return prev;
+        }
+        return prev + 1;
+      });
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [replayActive, replayPlaying, replaySpeed, replayData]);
+
+  const displayedEntities = useMemo<Entity[]>(() => {
+    if (replayActive && replayData && replayData.frames[replayIdx]) {
+      return replayData.frames[replayIdx].entities;
+    }
+    return snapshot?.entities ?? [];
+  }, [replayActive, replayData, replayIdx, snapshot]);
+
   const drones = useMemo<Entity[]>(
-    () => (snapshot?.entities ?? []).filter((e) => Boolean(e.capability) && !e.track),
-    [snapshot]
+    () => displayedEntities.filter((e) => Boolean(e.capability) && !e.track),
+    [displayedEntities]
   );
 
   const tracks = useMemo<Entity[]>(
-    () => (snapshot?.entities ?? []).filter((e) => Boolean(e.track)),
-    [snapshot]
+    () => displayedEntities.filter((e) => Boolean(e.track)),
+    [displayedEntities]
   );
 
   const geoShapes = useMemo<Entity[]>(
     () =>
-      (snapshot?.entities ?? []).filter(
+      displayedEntities.filter(
         (e) => Boolean(e.geo_shape && e.geo_shape.kind === 2 && e.geo_shape.polygon.length >= 3)
       ),
-    [snapshot]
+    [displayedEntities]
   );
 
   const airTraffic = useMemo<Entity[]>(
-    () => (snapshot?.entities ?? []).filter((e) => Boolean(e.air_traffic && e.pose?.global)),
-    [snapshot]
+    () => displayedEntities.filter((e) => Boolean(e.air_traffic && e.pose?.global)),
+    [displayedEntities]
+  );
+
+  const sensorFeedDrone = useMemo<Entity | null>(
+    () => (sensorFeedDroneId ? drones.find((d) => d.id === sensorFeedDroneId) ?? drones[0] ?? null : null),
+    [sensorFeedDroneId, drones]
   );
 
   const wind = drones[0]?.kinematics;
@@ -363,6 +422,32 @@ export default function App() {
     const res = await safeFetch('/api/chaos/adsb-intruder', { method: 'POST' });
     if (!res) return;
     notify('Manned helicopter MEDEVAC-1 inbound at 55m (FAA Part 108 DAA yielding active)');
+  };
+
+  const toggleMissionReplay = async () => {
+    if (replayActive) {
+      setReplayActive(false);
+      setReplayPlaying(false);
+      notify('Returned to live real-time telemetry stream');
+      return;
+    }
+    const res = await safeFetch('/api/replay/frames');
+    if (!res || !res.ok) return;
+    const data: ReplayResponseDto = await res.json();
+    if (data.frames.length === 0) {
+      notify('No replay frames buffered yet (wait 2 seconds and retry).');
+      return;
+    }
+    setReplayData(data);
+    setReplayIdx(0);
+    setReplayActive(true);
+    setReplayPlaying(true);
+    notify(`Loaded ${data.frames.length}s MCAP Mission Replay (${data.milestones.length} milestones)`);
+  };
+
+  const openAarReport = () => {
+    window.open('/api/reports/aar', '_blank', 'noopener,noreferrer');
+    notify('Opened After-Action & FAA Part 108 Compliance Report');
   };
 
   const draftCopilotMission = async (promptText?: string) => {
@@ -601,6 +686,16 @@ export default function App() {
                   <div className="btn-group">
                     <button
                       className="btn-icon"
+                      title="Open Live EO/IR Sensor Feed + MISB 0601 KLV HUD"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSensorFeedDroneId(d.id);
+                      }}
+                    >
+                      <Video size={12} />
+                    </button>
+                    <button
+                      className="btn-icon"
                       title="Hold Position"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -743,6 +838,30 @@ export default function App() {
               title="Inspect live binary MISB ST 0601.19 KLV telemetry packet (STANAG 4609)"
             >
               <FileCode2 size={13} /> MISB 0601 KLV
+            </button>
+          </div>
+
+          <div className="draw-row">
+            <button
+              className={`btn ${replayActive ? 'btn-active' : 'btn-secondary'}`}
+              onClick={toggleMissionReplay}
+              title="Scrub and replay recorded MCAP mission timeline in the 3D map"
+            >
+              <History size={13} /> {replayActive ? 'Exit Replay' : 'Replay'}
+            </button>
+            <button
+              className="btn btn-secondary"
+              onClick={openAarReport}
+              title="Generate one-click After-Action & FAA Part 108 Compliance Audit Report"
+            >
+              <FileText size={13} /> AAR Report
+            </button>
+            <button
+              className="btn btn-secondary"
+              onClick={() => setSensorFeedDroneId(selectedDroneId ?? drones[0]?.id ?? 'drone-1')}
+              title="Open Live EO/IR Gimbal Feed with synchronized MISB ST 0601.19 KLV HUD"
+            >
+              <Video size={13} /> EO/IR
             </button>
           </div>
 
@@ -948,27 +1067,114 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom-Center Offline C2 Mission Copilot Bar */}
+      {sensorFeedDrone && (
+        <SensorFeedModal
+          drone={sensorFeedDrone}
+          tracks={tracks}
+          onClose={() => setSensorFeedDroneId(null)}
+          onAssignTracker={assignTracker}
+        />
+      )}
+
+      {/* Bottom-Center Offline C2 Mission Copilot + Replay Timeline Bar */}
       <div className="copilot-dock">
+        {replayActive && replayData && (
+          <div className="replay-bar">
+            <div className="replay-top">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="pill pill-purple">MCAP REPLAY</span>
+                <span className="mono" style={{ fontSize: 11, color: '#cbd5e1' }}>
+                  T+{replayIdx}s / {Math.max(0, replayData.frames.length - 1)}s
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 5 }}>
+                <button
+                  className="btn btn-compact"
+                  onClick={() => setReplayPlaying((p) => !p)}
+                >
+                  {replayPlaying ? <Pause size={11} /> : <Play size={11} />}{' '}
+                  {replayPlaying ? 'Pause' : 'Play'}
+                </button>
+                <button
+                  className="btn btn-compact"
+                  onClick={() =>
+                    setReplaySpeed((s) => (s === 1 ? 4 : s === 4 ? 10 : 1))
+                  }
+                >
+                  {replaySpeed}x
+                </button>
+                <button
+                  className="btn btn-primary"
+                  style={{ padding: '3px 8px', fontSize: 10 }}
+                  onClick={toggleMissionReplay}
+                >
+                  LIVE
+                </button>
+              </div>
+            </div>
+
+            <input
+              type="range"
+              className="replay-slider"
+              min={0}
+              max={Math.max(0, replayData.frames.length - 1)}
+              value={replayIdx}
+              onChange={(e) => {
+                setReplayPlaying(false);
+                setReplayIdx(Number(e.target.value));
+              }}
+            />
+
+            {replayData.milestones.length > 0 && (
+              <div className="replay-milestones">
+                {replayData.milestones.slice(-6).map((m, i) => (
+                  <button
+                    key={`${m.frame_idx}-${i}`}
+                    className="milestone-chip mono"
+                    title={m.label}
+                    onClick={() => {
+                      setReplayPlaying(false);
+                      setReplayIdx(m.frame_idx);
+                    }}
+                  >
+                    {m.kind} @{m.frame_idx}s
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {copilotProposal && (
           <div className="copilot-proposal">
             <div className="card-row" style={{ marginBottom: 6 }}>
               <strong className="copilot-title">
                 <Sparkles size={13} /> COPILOT MISSION DRAFT (HUMAN-ON-THE-LOOP)
               </strong>
-              <span className="pill pill-blue">{copilotProposal.actions.length} STEPS</span>
+              <div style={{ display: 'flex', gap: 5 }}>
+                {copilotProposal.engine && (
+                  <span className="pill pill-purple">
+                    {copilotProposal.engine.toUpperCase()}
+                  </span>
+                )}
+                <span className="pill pill-blue">{copilotProposal.actions.length} STEPS</span>
+              </div>
             </div>
             <div className="copilot-summary">{copilotProposal.summary}</div>
-            <ul className="copilot-steps">
-              {copilotProposal.actions.map((a, idx) => (
-                <li key={idx}>{a.label}</li>
-              ))}
-            </ul>
+            {copilotProposal.actions.length > 0 && (
+              <ul className="copilot-steps">
+                {copilotProposal.actions.map((a, idx) => (
+                  <li key={idx}>{a.label}</li>
+                ))}
+              </ul>
+            )}
             <div className="copilot-safety">{copilotProposal.safety_note}</div>
             <div className="draw-row" style={{ marginTop: 8 }}>
-              <button className="btn btn-primary" onClick={approveCopilotProposal}>
-                <ShieldCheck size={13} /> Approve & Sign (Ed25519)
-              </button>
+              {copilotProposal.actions.length > 0 && (
+                <button className="btn btn-primary" onClick={approveCopilotProposal}>
+                  <ShieldCheck size={13} /> Approve & Sign (Ed25519)
+                </button>
+              )}
               <button
                 className="btn btn-secondary"
                 onClick={() => {
@@ -976,7 +1182,7 @@ export default function App() {
                   setDraftPolygon([]);
                 }}
               >
-                Discard
+                {copilotProposal.actions.length > 0 ? 'Discard' : 'Close'}
               </button>
             </div>
           </div>
@@ -993,7 +1199,7 @@ export default function App() {
           <input
             className="copilot-input"
             type="text"
-            placeholder='Mission Copilot (offline): e.g. "Search east sector, sever cellular, and deploy relay"'
+            placeholder='Mission Copilot: "Search east & deploy relay", "Spawn medevac heli", or "Fleet battery status?"'
             value={copilotInput}
             onChange={(e) => setCopilotInput(e.target.value)}
           />

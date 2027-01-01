@@ -13,6 +13,7 @@ ed25519-dalek.workspace = true
 fleet-common.workspace = true
 fleet-cot-bridge.workspace = true
 fleet-misb-klv.workspace = true
+fleet-ota.workspace = true
 fleet-edge-agent.workspace = true
 fleet-mock-sim.workspace = true
 fleet-net-chaos.workspace = true

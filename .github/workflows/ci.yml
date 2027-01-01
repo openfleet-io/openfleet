@@ -40,6 +40,24 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen
 
+  arm64-edge-build:
+    name: ARM64 Companion Edge Binary (Jetson / RPi5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install aarch64 cross-linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-edge
+      - name: Cross-compile fleet-edge-agent for aarch64-unknown-linux-gnu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target aarch64-unknown-linux-gnu --bin fleet-edge-agent
+
   web-build:
     name: C2 Web UI TypeCheck & Build
     runs-on: ubuntu-latest

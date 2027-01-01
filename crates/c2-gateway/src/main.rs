@@ -1,9 +1,13 @@
-use std::collections::{HashMap, HashSet};
+mod aar;
+mod copilot_llm;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::aar::{build_aar_report, build_replay_response, render_aar_html, ReplayFrame};
 use anyhow::Result;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -35,6 +39,7 @@ use fleet_edge_agent::safety_guard::{
 use fleet_misb_klv::{entity_to_misb_klv, verify_misb_klv_checksum, MISB_0601_UNIVERSAL_KEY};
 use fleet_mock_sim::MockDroneConfig;
 use fleet_net_chaos::{compute_mesh_topology, ChaosConfig, MeshTopology};
+use fleet_ota::AbSlotManager;
 use fleet_proto::command_payload::Command;
 use fleet_proto::{
     AirTraffic, AssignMissionCommand, CommandPayload, Entity, FlightMode, GeoShape, GeoShapeKind,
@@ -85,6 +90,18 @@ struct Args {
     /// Optional directory containing built C2 web UI (`apps/c2-web/dist`) to serve on `/`.
     #[arg(long)]
     web_dir: Option<PathBuf>,
+
+    /// Optional local OpenAI-compatible LLM URL (e.g. Ollama `http://127.0.0.1:11434/v1/chat/completions`).
+    #[arg(long, env = "OPENFLEET_COPILOT_LLM_URL")]
+    copilot_llm_url: Option<String>,
+
+    /// Model name passed to `--copilot-llm-url` when local LLM inference is enabled.
+    #[arg(
+        long,
+        env = "OPENFLEET_COPILOT_LLM_MODEL",
+        default_value = "qwen2.5:7b-instruct"
+    )]
+    copilot_llm_model: String,
 }
 
 struct AppState {
@@ -99,6 +116,11 @@ struct AppState {
     ddil: SharedDdilContext,
     active_polygon: Mutex<Option<MissionAreaDto>>,
     ws_tx: broadcast::Sender<String>,
+    session_started_ms: u64,
+    replay_history: Mutex<VecDeque<ReplayFrame>>,
+    ota_manager: Mutex<AbSlotManager>,
+    copilot_llm_url: Option<String>,
+    copilot_llm_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,10 +257,16 @@ struct CopilotAction {
 
 #[derive(Debug, Serialize)]
 struct CopilotProposal {
+    engine: String,
     summary: String,
     safety_note: String,
     preview_polygon: Option<Vec<[f64; 2]>>,
     actions: Vec<CopilotAction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AarQuery {
+    format: Option<String>,
 }
 
 impl AppState {
@@ -896,10 +924,150 @@ async fn post_copilot_plan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CopilotRequest>,
 ) -> impl IntoResponse {
+    // 1. If a local LLM endpoint (Ollama / llama.cpp / vLLM) is configured, query it first
+    //    grounded in live fleet state, then fall back cleanly to deterministic offline logic.
+    if let Some(llm_url) = &state.copilot_llm_url {
+        let fleet_ctx = {
+            let st = state.store.lock().unwrap();
+            let lines: Vec<String> = st
+                .all()
+                .into_iter()
+                .map(|e| {
+                    if let Some(pwr) = e.power.as_ref() {
+                        format!(
+                            "drone {} mode={:?} batt={:.0}% rtb_s={:.0} note={}",
+                            e.id,
+                            e.flight_status.as_ref().map(|f| f.mode).unwrap_or(0),
+                            pwr.battery_pct,
+                            pwr.time_to_rtb_s,
+                            e.flight_status
+                                .as_ref()
+                                .map(|f| f.status_note.as_str())
+                                .unwrap_or("")
+                        )
+                    } else if let Some(tr) = e.track.as_ref() {
+                        format!(
+                            "track {} class={} conf={:.0}% assigned={}",
+                            e.id,
+                            tr.classification,
+                            tr.confidence * 100.0,
+                            tr.assigned_drone_id
+                        )
+                    } else if let Some(at) = e.air_traffic.as_ref() {
+                        format!("adsb {} callsign={}", e.id, at.callsign)
+                    } else {
+                        format!("entity {}", e.id)
+                    }
+                })
+                .collect();
+            lines.join("\n")
+        };
+
+        if let Ok(parsed) =
+            copilot_llm::query_local_llm(llm_url, &state.copilot_llm_model, &fleet_ctx, &req.prompt)
+                .await
+        {
+            let llm_actions: Vec<CopilotAction> = parsed
+                .actions
+                .into_iter()
+                .map(|a| CopilotAction {
+                    label: a.label,
+                    method: a.method,
+                    endpoint: a.endpoint,
+                    body: a.body,
+                })
+                .collect();
+            state.ddil.push_event(format!(
+                "COPILOT (LOCAL LLM {}): \"{}\" -> {} action(s)",
+                state.copilot_llm_model,
+                req.prompt.trim(),
+                llm_actions.len()
+            ));
+            return Json(CopilotProposal {
+                engine: format!("local-llm:{}", state.copilot_llm_model),
+                summary: parsed.summary,
+                safety_note: "Local LLM proposal filtered by deterministic endpoint allowlist & SafetyEnergyGuard; execution requires Ed25519 approval.".into(),
+                preview_polygon: None,
+                actions: llm_actions,
+            });
+        }
+    }
+
     let lower = req.prompt.to_lowercase();
     let mut actions: Vec<CopilotAction> = Vec::new();
     let mut preview_polygon: Option<Vec<[f64; 2]>> = None;
     let mut notes: Vec<String> = Vec::new();
+
+    // Grounded diagnostic Q&A mode when the operator asks a live fleet status question.
+    let is_question = lower.starts_with("why")
+        || lower.starts_with("what")
+        || lower.starts_with("how")
+        || lower.contains("status")
+        || lower.contains("battery")
+        || lower.contains("health");
+    let has_action_verb = lower.contains("search")
+        || lower.contains("patrol")
+        || lower.contains("relay")
+        || lower.contains("rtb")
+        || lower.contains("recall")
+        || lower.contains("blackout")
+        || lower.contains("jam")
+        || lower.contains("heli")
+        || lower.contains("daa")
+        || lower.contains("handoff")
+        || lower.contains("perch");
+
+    if is_question && !has_action_verb {
+        let diag = {
+            let st = state.store.lock().unwrap();
+            let mut drone_notes: Vec<String> = st
+                .all()
+                .into_iter()
+                .filter(|e| e.capability.is_some() && e.track.is_none())
+                .map(|e| {
+                    let batt = e.power.as_ref().map(|p| p.battery_pct).unwrap_or(0.0);
+                    let rtb = e.power.as_ref().map(|p| p.time_to_rtb_s).unwrap_or(0.0);
+                    let note = e
+                        .flight_status
+                        .as_ref()
+                        .map(|f| f.status_note.as_str())
+                        .unwrap_or("nominal");
+                    format!(
+                        "{}: {:.0}% ({:.0}s to RTB, {})",
+                        e.id.to_uppercase(),
+                        batt,
+                        rtb,
+                        note
+                    )
+                })
+                .collect();
+            drone_notes.sort();
+            let track_cnt = st.all().into_iter().filter(|e| e.track.is_some()).count();
+            let nfz_cnt = st
+                .all()
+                .into_iter()
+                .filter(|e| {
+                    e.geo_shape
+                        .as_ref()
+                        .map(|g| !g.polygon.is_empty())
+                        .unwrap_or(false)
+                })
+                .count();
+            format!(
+                "Live Fleet Posture ({} tracks, {} active NFZs): {}",
+                track_cnt,
+                nfz_cnt,
+                drone_notes.join(" | ")
+            )
+        };
+        return Json(CopilotProposal {
+            engine: "deterministic-offline".into(),
+            summary: diag,
+            safety_note: "Read-only diagnostic grounded in live CRDT EntityStore (no actuator commands proposed).".into(),
+            preview_polygon: None,
+            actions: Vec::new(),
+        });
+    }
 
     // Sector presets around origin for natural-language mission drafting.
     let east_sector: Vec<[f64; 2]> = vec![
@@ -914,6 +1082,20 @@ async fn post_copilot_plan(
         [-122.1660, 37.4307],
         [-122.1714, 37.4307],
     ];
+
+    if lower.contains("heli")
+        || lower.contains("medevac")
+        || lower.contains("daa")
+        || lower.contains("intruder")
+    {
+        actions.push(CopilotAction {
+            label: "Spawn Manned Helicopter MEDEVAC-1 (Test Automated ADS-B DAA Yielding)".into(),
+            method: "POST".into(),
+            endpoint: "/api/chaos/adsb-intruder".into(),
+            body: serde_json::json!({}),
+        });
+        notes.push("inject manned helicopter to verify ADS-B DAA right-of-way yielding".into());
+    }
 
     if lower.contains("jam") || lower.contains("gps denied") || lower.contains("spoof") {
         actions.push(CopilotAction {
@@ -1078,11 +1260,92 @@ async fn post_copilot_plan(
     ));
 
     Json(CopilotProposal {
+        engine: "deterministic-offline".into(),
         summary,
         safety_note: "All waypoints enforced by deterministic 3D Geofence & wind-aware EnergyGuard; commands require Ed25519 signature.".into(),
         preview_polygon,
         actions,
     })
+}
+
+async fn get_replay_frames(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let history = state.replay_history.lock().unwrap();
+    let events = state.ddil.events.lock().unwrap().clone();
+    Json(build_replay_response(
+        &history,
+        &events,
+        state.session_started_ms,
+    ))
+}
+
+async fn get_aar_report(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AarQuery>,
+) -> impl IntoResponse {
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let now_ms = now_unix_ms();
+    let duration_s = now_ms.saturating_sub(state.session_started_ms) / 1000;
+    let entities: Vec<Entity> = {
+        let st = state.store.lock().unwrap();
+        st.all().into_iter().cloned().collect()
+    };
+    let events = state.ddil.events.lock().unwrap().clone();
+    let frames_count = state.replay_history.lock().unwrap().len();
+    let active_base_id = state.active_base_id.lock().unwrap().clone();
+    let lease_epoch = *state.lease_epoch.lock().unwrap();
+    let sig_suite = state
+        .ddil
+        .verifier
+        .read()
+        .unwrap()
+        .suite_name()
+        .to_uppercase();
+
+    let report = build_aar_report(
+        unix_secs_to_iso8601(now_s),
+        active_base_id,
+        lease_epoch,
+        state.ddil.cipher.name().to_string(),
+        sig_suite,
+        duration_s,
+        frames_count,
+        &entities,
+        &events,
+    );
+
+    if q.format.as_deref() == Some("json") {
+        Json(report).into_response()
+    } else {
+        let html = render_aar_html(&report);
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response()
+    }
+}
+
+async fn get_ota_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mgr = state.ota_manager.lock().unwrap();
+    match mgr.state() {
+        Ok(slot_state) => Json(serde_json::json!({
+            "ok": true,
+            "air_gapped": true,
+            "signing_suite": "ed25519+sha256",
+            "target_arch": "aarch64-unknown-linux-gnu",
+            "slot_state": slot_state
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("OTA slot read error: {err}"),
+        )
+            .into_response(),
+    }
 }
 
 /// Decodes standard RFC 4648 base64 without adding external crate dependencies.
@@ -1902,6 +2165,11 @@ async fn main() -> Result<()> {
         ddil: Arc::clone(&ddil),
         active_polygon: Mutex::new(None),
         ws_tx: ws_tx.clone(),
+        session_started_ms: now_unix_ms(),
+        replay_history: Mutex::new(VecDeque::with_capacity(600)),
+        ota_manager: Mutex::new(AbSlotManager::open("logs/ota_slots", "0.6.0")?),
+        copilot_llm_url: args.copilot_llm_url.clone(),
+        copilot_llm_model: args.copilot_llm_model.clone(),
     });
 
     // Background MCAP recorder + AEAD-authenticated Zenoh Entity subscriber with Revocation + Track Fusion!
@@ -1981,6 +2249,33 @@ async fn main() -> Result<()> {
                 }
                 let topo = compute_mesh_topology(origin, &base_id, &base_enu, &positions, &chaos);
                 *topo_state.ddil.topology.write().unwrap() = topo;
+
+                // Record lightweight 1 Hz world snapshot for in-browser Mission Replay (600s rolling window).
+                if tick_count.is_multiple_of(5) {
+                    let frame_entities: Vec<Entity> = {
+                        let st = topo_state.store.lock().unwrap();
+                        st.all()
+                            .into_iter()
+                            .cloned()
+                            .map(|mut e| {
+                                if let Some(tr) = e.track.as_mut() {
+                                    tr.thumbnail_jpeg.clear();
+                                }
+                                e
+                            })
+                            .collect()
+                    };
+                    let ev_count = topo_state.ddil.events.lock().unwrap().len();
+                    let mut hist = topo_state.replay_history.lock().unwrap();
+                    if hist.len() >= 600 {
+                        hist.pop_front();
+                    }
+                    hist.push_back(ReplayFrame {
+                        ts_ms: now_unix_ms(),
+                        entities: frame_entities,
+                        events_count: ev_count,
+                    });
+                }
 
                 // Zero-Gap Predictive Relief-on-Station check (every ~2s).
                 if tick_count.is_multiple_of(10) {
@@ -2144,6 +2439,9 @@ async fn main() -> Result<()> {
         .route("/api/bases/handoff", post(post_lease_handoff))
         .route("/api/demo/reset", post(post_demo_reset))
         .route("/api/copilot/plan", post(post_copilot_plan))
+        .route("/api/replay/frames", get(get_replay_frames))
+        .route("/api/reports/aar", get(get_aar_report))
+        .route("/api/ota/status", get(get_ota_status))
         .route("/api/interop/cot", get(get_cot_xml))
         .route("/api/interop/klv/{drone_id}", get(get_misb_klv))
         .route("/ws", get(ws_handler))

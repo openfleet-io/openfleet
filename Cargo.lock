@@ -990,6 +990,7 @@ dependencies = [
  "fleet-misb-klv",
  "fleet-mock-sim",
  "fleet-net-chaos",
+ "fleet-ota",
  "fleet-proto",
  "hex",
  "prost",
@@ -1073,6 +1074,18 @@ dependencies = [
  "fleet-common",
  "fleet-proto",
  "serde",
+]
+
+[[package]]
+name = "fleet-ota"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

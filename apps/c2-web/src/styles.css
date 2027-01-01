@@ -831,3 +831,121 @@ body,
   border: 1px solid rgba(34, 211, 238, 0.35);
   background: #020617;
 }
+
+
+/* Live EO/IR Sensor Feed & MISB KLV HUD */
+.modal-sensor {
+  width: min(760px, 94vw);
+}
+
+.sensor-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: #020617;
+}
+
+.sensor-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.hud-overlay {
+  position: absolute;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #e0f2fe;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  background: rgba(2, 6, 23, 0.55);
+  padding: 4px 7px;
+  border-radius: 5px;
+  pointer-events: none;
+}
+
+.hud-tl { top: 8px; left: 8px; }
+.hud-tr { top: 8px; right: 8px; text-align: right; }
+.hud-bl { bottom: 8px; left: 8px; }
+.hud-br { bottom: 8px; right: 8px; text-align: right; }
+
+.sensor-footer {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sensor-stream-row {
+  display: flex;
+  gap: 8px;
+}
+
+.sensor-url-input {
+  flex: 1;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  color: #e2e8f0;
+  padding: 6px 9px;
+  font-size: 11px;
+  outline: none;
+}
+
+.sensor-url-input:focus {
+  border-color: #22d3ee;
+}
+
+.sensor-track-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* MCAP Mission Replay Scrubber Bar */
+.replay-bar {
+  background: rgba(9, 14, 23, 0.94);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(168, 85, 247, 0.55);
+  border-radius: 10px;
+  padding: 10px 12px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.replay-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.replay-slider {
+  width: 100%;
+  accent-color: #a855f7;
+  cursor: pointer;
+}
+
+.replay-milestones {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.milestone-chip {
+  background: rgba(168, 85, 247, 0.16);
+  color: #e9d5ff;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.milestone-chip:hover {
+  background: rgba(168, 85, 247, 0.32);
+}
