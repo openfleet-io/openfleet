@@ -87,6 +87,8 @@ cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --autopilot 
 
 ## Architecture & Documentation
 
+- **Documentation Hub:** [docs/README.md](docs/README.md)
+- **Complete Configuration Reference:** [docs/CONFIGURATION.md](docs/CONFIGURATION.md) (all CLI flags, env vars, 5-type `FleetSpec` JSON schema, and runtime APIs)
 - **Full Technical Specification (PDF):** [docs/TECHNICAL_ARCHITECTURE.pdf](docs/TECHNICAL_ARCHITECTURE.pdf)
 - **Markdown Architecture Reference:** [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md)
 - **50/100-Drone Swarm Benchmarks:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (`cargo run --release --bin fleet-bench`)
