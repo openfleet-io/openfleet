@@ -29,16 +29,17 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --workspace
-      - name: Python SDK & Perception Ruff lint check
+      - name: Python SDK, Perception & ROS 2 Ruff lint check
         uses: astral-sh/ruff-action@v3
         with:
-          args: check sdk/python perception
-      - name: Run Python SDK & Perception unit tests
+          args: check sdk/python perception adapters/ros2
+      - name: Run Python SDK, Perception & ROS 2 unit tests
         run: |
           python3 -m unittest discover -s sdk/python -v
           python3 -m unittest discover -s perception -v
+          python3 -m unittest discover -s adapters/ros2 -v
       - name: Build release binaries
-        run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen --bin fleet-ota-cli
+        run: cargo build --release --bin fleet-c2-gateway --bin fleet-edge-agent --bin fleet-keygen --bin fleet-ota-cli --bin fleet-bench
 
   arm64-edge-build:
     name: ARM64 Companion Edge Binary (Jetson / RPi5)

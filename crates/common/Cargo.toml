@@ -9,6 +9,10 @@ description = "Shared CRDT Entity Store, HLC, WGS84<->ENU geo math, Ed25519 auth
 name = "fleet-keygen"
 path = "src/bin/fleet_keygen.rs"
 
+[[bin]]
+name = "fleet-bench"
+path = "src/bin/fleet_bench.rs"
+
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true

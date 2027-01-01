@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod cbba;
+pub mod emitter;
 pub mod fusion;
 pub mod geo;
 pub mod hlc;

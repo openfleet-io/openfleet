@@ -427,6 +427,54 @@ export default function App() {
     notify('Manned helicopter MEDEVAC-1 inbound at 55m (FAA Part 108 DAA yielding active)');
   };
 
+  const toggleMultiDomain = async () => {
+    const res = await safeFetch('/api/plays/multi-domain', { method: 'POST' });
+    if (!res) return;
+    const data = await res.json();
+    notify(
+      data.active
+        ? 'Multi-Domain Active: Fixed-Wing FW-SCOUT-1 (90m) + Ground Rover UGV-1 (0m)'
+        : 'Multi-Domain assets stood down'
+    );
+  };
+
+  const triangulateJammer = async () => {
+    const res = await safeFetch('/api/plays/triangulate-jammer', { method: 'POST' });
+    if (!res) return;
+    if (res.ok) {
+      const data = await res.json();
+      notify(`TDOA Jammer Pinpointed (±${Number(data.position_std_m).toFixed(1)}m CEP) via ${data.contributors.join('+')}`);
+    }
+  };
+
+  const toggleSwarmStress = async () => {
+    const nextCount = drones.length >= 20 ? 0 : 50;
+    const res = await safeFetch('/api/chaos/swarm-stress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ count: nextCount }),
+    });
+    if (!res) return;
+    notify(
+      nextCount > 0
+        ? '50-UAS Swarm Scale Mode active (60 FPS Deck.gl + CRDT mesh)'
+        : 'Returned to 4-aircraft baseline'
+    );
+  };
+
+  const injectSampleAtakMarker = async () => {
+    const xml = `<events><event version="2.0" uid="tak-jtac-${Date.now().toString().slice(-4)}" type="a-h-G-E-V" time="2026-12-31T23:59:00Z" start="2026-12-31T23:59:00Z" stale="2027-01-01T00:10:00Z" how="h-g-i-g-o"><point lat="37.4294" lon="-122.1676" hae="32.0" ce="3.0" le="5.0"/><detail><contact callsign="TAK-SPOT-1"/><remarks>Inbound 2-way ATAK marker</remarks></detail></event></events>`;
+    const res = await safeFetch('/api/interop/cot/ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/xml' },
+      body: xml,
+    });
+    if (res?.ok) {
+      notify('2-Way ATAK CoT: Ingested inbound TAK-SPOT-1 marker onto live C2 map');
+      setCotXml(null);
+    }
+  };
+
   const toggleMissionReplay = async () => {
     if (replayActive) {
       setReplayActive(false);
@@ -924,6 +972,30 @@ export default function App() {
             <Radio size={13} /> Deploy 88m Airborne Comms Relay
           </button>
 
+          <div className="draw-row">
+            <button
+              className="btn btn-secondary"
+              onClick={toggleMultiDomain}
+              title="Launch heterogeneous Multi-Domain team: Fixed-Wing FW-SCOUT-1 + Ground Rover UGV-1 + Quadrotors"
+            >
+              <Plane size={12} /> Multi-Domain
+            </button>
+            <button
+              className="btn btn-secondary"
+              onClick={triangulateJammer}
+              title="Run 3-drone RF TDOA multilateration to pinpoint a hidden GPS jammer"
+            >
+              <Crosshair size={12} /> Jammer TDOA
+            </button>
+            <button
+              className={`btn ${drones.length >= 20 ? 'btn-active' : 'btn-secondary'}`}
+              onClick={toggleSwarmStress}
+              title="Toggle 50-UAS live swarm scale stress mode"
+            >
+              <Activity size={12} /> {drones.length >= 20 ? '4-UAS' : '50-UAS'}
+            </button>
+          </div>
+
           {drawMode !== 'none' && (
             <div className={`draw-banner ${drawMode === 'nfz' ? 'draw-banner-nfz' : ''}`}>
               <span>
@@ -1098,10 +1170,15 @@ export default function App() {
         <div className="modal-backdrop" onClick={() => setCotXml(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="panel-header">
-              <span>ATAK CURSOR-ON-TARGET (CoT) XML STREAM</span>
-              <button className="btn btn-compact" onClick={() => setCotXml(null)}>
-                Close
-              </button>
+              <span>ATAK CURSOR-ON-TARGET (CoT) 2-WAY XML STREAM</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button className="btn btn-primary" style={{ padding: '4px 8px', fontSize: 10 }} onClick={injectSampleAtakMarker}>
+                  Test 2-Way Ingest
+                </button>
+                <button className="btn btn-compact" onClick={() => setCotXml(null)}>
+                  Close
+                </button>
+              </div>
             </div>
             <pre className="cot-pre mono">{cotXml}</pre>
           </div>

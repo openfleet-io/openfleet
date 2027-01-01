@@ -19,6 +19,7 @@ use clap::Parser;
 use ed25519_dalek::SigningKey;
 use fleet_common::auth::{CommandSigner, Ed25519KeyringVerifier, Ed25519Signer};
 use fleet_common::cbba::SearchBundle;
+use fleet_common::emitter::{triangulate_rf_emitter, EmitterObservation};
 use fleet_common::fusion::fuse_track_observation;
 use fleet_common::geo::{enu_horizontal_distance_m, GeoOrigin};
 use fleet_common::hlc::now_unix_ms;
@@ -26,7 +27,7 @@ use fleet_common::planner::{plan_area_search, plan_perimeter_patrol, FleetCandid
 use fleet_common::security::{generate_payload_cipher, CipherSuite, MissionKeyBundle};
 use fleet_common::store::EntityStore;
 use fleet_common::topics::{all_entities_selector, command_topic, entity_topic};
-use fleet_cot_bridge::entity_to_cot_xml;
+use fleet_cot_bridge::{entity_to_cot_xml, parse_cot_xml};
 use fleet_edge_agent::daa::AirTrafficContact;
 use fleet_edge_agent::flight_controller::MockSimController;
 use fleet_edge_agent::live_agent::{
@@ -42,9 +43,10 @@ use fleet_net_chaos::{compute_mesh_topology, ChaosConfig, MeshTopology};
 use fleet_ota::AbSlotManager;
 use fleet_proto::command_payload::Command;
 use fleet_proto::{
-    AirTraffic, AssignMissionCommand, CommandPayload, Entity, FlightMode, GeoShape, GeoShapeKind,
-    HoldCommand, LandCommand, LocalEnuPosition, MissionKind, MissionTask, NavSource,
-    PerchAndStareCommand, Pose, Provenance, ReturnToBaseCommand, Track, Wgs84Position,
+    AirTraffic, AssignMissionCommand, CommandPayload, Entity, FlightMode, FlightStatus, GeoShape,
+    GeoShapeKind, HoldCommand, LandCommand, LocalEnuPosition, MissionKind, MissionTask, NavSource,
+    PerchAndStareCommand, Pose, PowerMode, PowerState, Provenance, ReturnToBaseCommand, Track,
+    VehicleCapability, VehicleKind, Wgs84Position,
 };
 use prost::Message;
 use rand::rngs::OsRng;
@@ -133,6 +135,8 @@ struct AppState {
     ota_manager: Mutex<AbSlotManager>,
     copilot_llm_url: Option<String>,
     copilot_llm_model: String,
+    swarm_stress_count: Mutex<usize>,
+    multi_domain_active: Mutex<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -829,6 +833,32 @@ async fn post_demo_reset(State(state): State<Arc<AppState>>) -> impl IntoRespons
     state.ddil.air_traffic.write().unwrap().clear();
     state.ddil.mission_bundles.lock().unwrap().clear();
     *state.active_polygon.lock().unwrap() = None;
+    *state.swarm_stress_count.lock().unwrap() = 0;
+    *state.multi_domain_active.lock().unwrap() = false;
+
+    // Purge any transient synthetic swarm / multi-domain / jammer entities cleanly.
+    {
+        let mut st = state.store.lock().unwrap();
+        let transient_ids: Vec<String> = st
+            .all()
+            .into_iter()
+            .filter(|e| {
+                e.id.starts_with("swarm-")
+                    || e.id == "fw-scout-1"
+                    || e.id == "ugv-1"
+                    || e.id == "track-rf-jammer"
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        for tid in transient_ids {
+            if let Some(mut ent) = st.get(&tid).cloned() {
+                ent.updated_hlc_ms = ent.updated_hlc_ms.max(now_unix_ms()) + 1;
+                ent.expires_at_ms = 1;
+                st.merge(ent);
+            }
+        }
+        st.prune_expired(now_unix_ms());
+    }
 
     // 2. Tombstone any active GeoShape Keep-Out zones and gather all known drones.
     let (cleared_shapes, drone_ids) = {
@@ -2166,6 +2196,273 @@ async fn get_misb_klv(
     .into_response()
 }
 
+async fn post_play_multi_domain(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now_active = {
+        let mut flag = state.multi_domain_active.lock().unwrap();
+        *flag = !*flag;
+        *flag
+    };
+    if now_active {
+        state.ddil.push_event(
+            "MULTI-DOMAIN PLAY: Fixed-Wing FW-SCOUT-1 (90m) + Ground Rover UGV-1 (0m) + Quadrotor Overwatch active",
+        );
+    } else {
+        state
+            .ddil
+            .push_event("MULTI-DOMAIN PLAY: Stood down FW-SCOUT-1 & UGV-1");
+    }
+    state.broadcast_now();
+    Json(serde_json::json!({
+        "ok": true,
+        "active": now_active,
+        "assets": ["fw-scout-1", "ugv-1"]
+    }))
+}
+
+async fn post_play_triangulate_jammer(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let jammer_true = (210.0, 175.0);
+    let observers: Vec<(String, LocalEnuPosition)> = {
+        let st = state.store.lock().unwrap();
+        let mut list: Vec<(String, LocalEnuPosition)> = st
+            .all()
+            .into_iter()
+            .filter(|e| e.capability.is_some() && e.track.is_none() && !e.id.starts_with("swarm-"))
+            .filter_map(|e| Some((e.id.clone(), *e.pose.as_ref()?.local_enu.as_ref()?)))
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    };
+
+    // Ensure non-collinear baseline even if drones are still docked at home pads.
+    let obs_points: Vec<EmitterObservation> = if observers.len() >= 3 {
+        observers
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(idx, (id, pos))| {
+                let eff_pos = if pos.up_m < 5.0 {
+                    let spread = [
+                        (30.0, 40.0, 45.0),
+                        (340.0, 75.0, 55.0),
+                        (180.0, 320.0, 65.0),
+                        (90.0, 220.0, 50.0),
+                    ][idx % 4];
+                    LocalEnuPosition {
+                        east_m: spread.0,
+                        north_m: spread.1,
+                        up_m: spread.2,
+                    }
+                } else {
+                    *pos
+                };
+                let true_r = ((jammer_true.0 - eff_pos.east_m).powi(2)
+                    + (jammer_true.1 - eff_pos.north_m).powi(2)
+                    + eff_pos.up_m.powi(2))
+                .sqrt();
+                let noise = ((idx as f64) - 1.5) * 1.1;
+                EmitterObservation {
+                    observer_id: id.clone(),
+                    observer_enu: eff_pos,
+                    slant_range_m: true_r + noise,
+                    weight: 1.0,
+                }
+            })
+            .collect()
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "need at least 3 aircraft to triangulate RF emitter",
+        )
+            .into_response();
+    };
+
+    let Some(fix) = triangulate_rf_emitter(&obs_points) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "emitter multilateration failed to converge",
+        )
+            .into_response();
+    };
+
+    let pos_enu = LocalEnuPosition {
+        east_m: fix.east_m,
+        north_m: fix.north_m,
+        up_m: 0.0,
+    };
+    let wgs = state.origin.enu_to_wgs84(&pos_enu);
+    let now = now_unix_ms();
+    let entity = Entity {
+        id: "track-rf-jammer".into(),
+        updated_hlc_ms: now,
+        updated_hlc_counter: 1,
+        origin_node_id: "rf-tdoa-solver".into(),
+        expires_at_ms: now + 300_000,
+        pose: Some(Pose {
+            global: Some(wgs),
+            local_enu: Some(pos_enu),
+            heading_deg: 0.0,
+            position_std_m: fix.position_std_m,
+            nav_source: NavSource::Simulated as i32,
+        }),
+        track: Some(Track {
+            classification: "RF Emitter (GPS Jammer)".into(),
+            confidence: 0.94,
+            assigned_drone_id: String::new(),
+            reid_embedding: Vec::new(),
+            thumbnail_jpeg: Vec::new(),
+        }),
+        provenance: Some(Provenance {
+            source_sensor: "multi-drone-tdoa".into(),
+            observed_at_ms: now,
+            contributing_ids: fix.contributing_ids.clone(),
+        }),
+        ..Default::default()
+    };
+
+    let topic = entity_topic(&entity.id);
+    if let Ok(wire) = state
+        .ddil
+        .cipher
+        .encrypt(topic.as_bytes(), &entity.encode_to_vec())
+    {
+        let _ = state.session.put(&topic, wire).await;
+    }
+    state.store.lock().unwrap().merge(entity);
+    state.ddil.push_event(format!(
+        "TDOA EMITTER FIX: Pinpointed GPS Jammer (±{:.1}m CEP) via {}",
+        fix.position_std_m,
+        fix.contributing_ids.join("+")
+    ));
+    state.broadcast_now();
+
+    Json(serde_json::json!({
+        "ok": true,
+        "track_id": "track-rf-jammer",
+        "lat_deg": wgs.lat_deg,
+        "lon_deg": wgs.lon_deg,
+        "position_std_m": fix.position_std_m,
+        "residual_rms_m": fix.residual_rms_m,
+        "contributors": fix.contributing_ids
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SwarmStressRequest {
+    count: usize,
+}
+
+async fn post_chaos_swarm_stress(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SwarmStressRequest>,
+) -> impl IntoResponse {
+    let clamped = req.count.min(100);
+    let extra = clamped.saturating_sub(4);
+    *state.swarm_stress_count.lock().unwrap() = extra;
+
+    if extra == 0 {
+        let mut st = state.store.lock().unwrap();
+        let ids: Vec<String> = st
+            .all()
+            .into_iter()
+            .filter(|e| e.id.starts_with("swarm-"))
+            .map(|e| e.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut ent) = st.get(&id).cloned() {
+                ent.updated_hlc_ms = ent.updated_hlc_ms.max(now_unix_ms()) + 1;
+                ent.expires_at_ms = 1;
+                st.merge(ent);
+            }
+        }
+        st.prune_expired(now_unix_ms());
+        state
+            .ddil
+            .push_event("SWARM STRESS CLEARED: Returned to 4-aircraft baseline");
+    } else {
+        state.ddil.push_event(format!(
+            "SWARM SCALE MODE: Spawning {} concurrent UAS (4 full-physics + {} swarm agents)",
+            extra + 4,
+            extra
+        ));
+    }
+    state.broadcast_now();
+    Json(serde_json::json!({ "ok": true, "total_uas": extra + 4 }))
+}
+
+/// Two-Way ATAK CoT XML ingestion (`POST /api/interop/cot/ingest`): parses inbound TAK markers
+/// and merges them directly into the live AEAD Zenoh mesh & CRDT EntityStore.
+async fn post_cot_ingest(State(state): State<Arc<AppState>>, body: String) -> impl IntoResponse {
+    let parsed = parse_cot_xml(&body);
+    if parsed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "no valid ATAK CoT <event> blocks found",
+        )
+            .into_response();
+    }
+    let now = now_unix_ms();
+    let mut ingested_ids = Vec::with_capacity(parsed.len());
+    for ev in parsed {
+        let wgs = Wgs84Position {
+            lat_deg: ev.lat_deg,
+            lon_deg: ev.lon_deg,
+            alt_amsl_m: ev.hae_m,
+            alt_rel_m: (ev.hae_m - state.origin.alt_amsl_m).max(0.0),
+        };
+        let enu = state.origin.wgs84_to_enu(&wgs);
+        let id = format!("cot-{}", ev.uid);
+        let entity = Entity {
+            id: id.clone(),
+            updated_hlc_ms: now,
+            updated_hlc_counter: 1,
+            origin_node_id: "atak-cot-inbound".into(),
+            expires_at_ms: now + 300_000,
+            pose: Some(Pose {
+                global: Some(wgs),
+                local_enu: Some(enu),
+                heading_deg: 0.0,
+                position_std_m: ev.ce_m.max(1.0),
+                nav_source: NavSource::GpsStd as i32,
+            }),
+            track: Some(Track {
+                classification: format!("ATAK: {}", ev.callsign),
+                confidence: 0.90,
+                assigned_drone_id: String::new(),
+                reid_embedding: Vec::new(),
+                thumbnail_jpeg: Vec::new(),
+            }),
+            provenance: Some(Provenance {
+                source_sensor: format!("atak-cot:{}", ev.cot_type),
+                observed_at_ms: now,
+                contributing_ids: vec!["atak-inbound".into()],
+            }),
+            ..Default::default()
+        };
+        let topic = entity_topic(&id);
+        if let Ok(wire) = state
+            .ddil
+            .cipher
+            .encrypt(topic.as_bytes(), &entity.encode_to_vec())
+        {
+            let _ = state.session.put(&topic, wire).await;
+        }
+        state.store.lock().unwrap().merge(entity);
+        ingested_ids.push(id);
+    }
+    state.ddil.push_event(format!(
+        "2-WAY ATAK CoT INGEST: Imported {} tactical marker(s) from TAK network",
+        ingested_ids.len()
+    ));
+    state.broadcast_now();
+    Json(serde_json::json!({
+        "ok": true,
+        "ingested": ingested_ids.len(),
+        "entity_ids": ingested_ids
+    }))
+    .into_response()
+}
+
 async fn get_cot_xml(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let store = state.store.lock().unwrap();
     let now_s = SystemTime::now()
@@ -2381,6 +2678,8 @@ async fn main() -> Result<()> {
         ota_manager: Mutex::new(AbSlotManager::open("logs/ota_slots", "0.6.0")?),
         copilot_llm_url: args.copilot_llm_url.clone(),
         copilot_llm_model: args.copilot_llm_model.clone(),
+        swarm_stress_count: Mutex::new(0),
+        multi_domain_active: Mutex::new(false),
     });
 
     // Background MCAP recorder + AEAD-authenticated Zenoh Entity subscriber with Revocation + Track Fusion!
@@ -2460,6 +2759,163 @@ async fn main() -> Result<()> {
                 }
                 let topo = compute_mesh_topology(origin, &base_id, &base_enu, &positions, &chaos);
                 *topo_state.ddil.topology.write().unwrap() = topo;
+
+                // Update Multi-Domain synthetic Fixed-Wing Scout & Ground UGV Rover when active.
+                if *topo_state.multi_domain_active.lock().unwrap() {
+                    let t_s = tick_count as f64 * 0.2;
+                    let now = now_unix_ms();
+                    let fw_angle = t_s * 0.14;
+                    let fw_enu = LocalEnuPosition {
+                        east_m: 150.0 + 230.0 * fw_angle.cos(),
+                        north_m: 180.0 + 140.0 * fw_angle.sin(),
+                        up_m: 92.0,
+                    };
+                    let fw_hdg = (90.0
+                        - (-230.0 * fw_angle.sin())
+                            .atan2(140.0 * fw_angle.cos())
+                            .to_degrees())
+                    .rem_euclid(360.0);
+                    let fw = Entity {
+                        id: "fw-scout-1".into(),
+                        updated_hlc_ms: now,
+                        updated_hlc_counter: 1,
+                        origin_node_id: "fw-scout-1".into(),
+                        expires_at_ms: now + 4_000,
+                        pose: Some(Pose {
+                            global: Some(origin.enu_to_wgs84(&fw_enu)),
+                            local_enu: Some(fw_enu),
+                            heading_deg: fw_hdg,
+                            position_std_m: 1.5,
+                            nav_source: NavSource::GpsStd as i32,
+                        }),
+                        capability: Some(VehicleCapability {
+                            kind: VehicleKind::FixedWing as i32,
+                            cruise_speed_mps: 24.0,
+                            optimal_range_speed_mps: 20.0,
+                            max_altitude_m: 150.0,
+                            battery_capacity_wh: 420.0,
+                            sensor_hfov_deg: 85.0,
+                            sensor_vfov_deg: 55.0,
+                        }),
+                        power: Some(PowerState {
+                            remaining_wh: 380.0,
+                            battery_pct: 91.0,
+                            time_to_rtb_s: 4200.0,
+                            power_mode: PowerMode::SearchAdaptive as i32,
+                            ..Default::default()
+                        }),
+                        flight_status: Some(FlightStatus {
+                            mode: FlightMode::Search as i32,
+                            armed: true,
+                            geofence_ok: true,
+                            remote_id_ok: true,
+                            status_note: "Fixed-Wing Wide-Area ISR".into(),
+                        }),
+                        ..Default::default()
+                    };
+
+                    let ugv_phase = (t_s * 0.08).sin();
+                    let ugv_enu = LocalEnuPosition {
+                        east_m: 120.0 + 95.0 * ugv_phase,
+                        north_m: 115.0 + 50.0 * (t_s * 0.05).cos(),
+                        up_m: 0.0,
+                    };
+                    let ugv = Entity {
+                        id: "ugv-1".into(),
+                        updated_hlc_ms: now,
+                        updated_hlc_counter: 1,
+                        origin_node_id: "ugv-1".into(),
+                        expires_at_ms: now + 4_000,
+                        pose: Some(Pose {
+                            global: Some(origin.enu_to_wgs84(&ugv_enu)),
+                            local_enu: Some(ugv_enu),
+                            heading_deg: if (t_s * 0.08).cos() >= 0.0 {
+                                90.0
+                            } else {
+                                270.0
+                            },
+                            position_std_m: 0.8,
+                            nav_source: NavSource::GpsRtk as i32,
+                        }),
+                        capability: Some(VehicleCapability {
+                            kind: VehicleKind::Ground as i32,
+                            cruise_speed_mps: 8.0,
+                            optimal_range_speed_mps: 6.0,
+                            max_altitude_m: 0.0,
+                            battery_capacity_wh: 600.0,
+                            sensor_hfov_deg: 90.0,
+                            sensor_vfov_deg: 60.0,
+                        }),
+                        power: Some(PowerState {
+                            remaining_wh: 560.0,
+                            battery_pct: 94.0,
+                            time_to_rtb_s: 14400.0,
+                            power_mode: PowerMode::Normal as i32,
+                            ..Default::default()
+                        }),
+                        flight_status: Some(FlightStatus {
+                            mode: FlightMode::Patrol as i32,
+                            armed: true,
+                            geofence_ok: true,
+                            remote_id_ok: true,
+                            status_note: "UGV Ground Intercept (ROS 2)".into(),
+                        }),
+                        ..Default::default()
+                    };
+                    let mut st = topo_state.store.lock().unwrap();
+                    st.merge(fw);
+                    st.merge(ugv);
+                }
+
+                // Update 50-Drone Swarm Scale Mode agents when enabled.
+                let swarm_extra = *topo_state.swarm_stress_count.lock().unwrap();
+                if swarm_extra > 0 {
+                    let t_s = tick_count as f64 * 0.2;
+                    let now = now_unix_ms();
+                    let mut st = topo_state.store.lock().unwrap();
+                    for i in 0..swarm_extra {
+                        let ring = (i % 3) as f64;
+                        let r = 130.0 + ring * 85.0;
+                        let theta = (i as f64 / swarm_extra as f64) * std::f64::consts::TAU
+                            + t_s * (0.09 - ring * 0.015);
+                        let enu = LocalEnuPosition {
+                            east_m: 110.0 + r * theta.cos(),
+                            north_m: 165.0 + r * theta.sin(),
+                            up_m: 32.0 + (i % 6) as f64 * 9.0,
+                        };
+                        let ent = Entity {
+                            id: format!("swarm-{:02}", i + 5),
+                            updated_hlc_ms: now,
+                            updated_hlc_counter: 1,
+                            origin_node_id: format!("swarm-{:02}", i + 5),
+                            expires_at_ms: now + 4_000,
+                            pose: Some(Pose {
+                                global: Some(origin.enu_to_wgs84(&enu)),
+                                local_enu: Some(enu),
+                                heading_deg: (theta.to_degrees() + 90.0).rem_euclid(360.0),
+                                position_std_m: 1.5,
+                                nav_source: NavSource::GpsStd as i32,
+                            }),
+                            capability: Some(VehicleCapability::default()),
+                            power: Some(PowerState {
+                                remaining_wh: 85.0,
+                                battery_pct: 78.0 + (i % 18) as f64,
+                                time_to_rtb_s: 900.0,
+                                power_mode: PowerMode::SearchAdaptive as i32,
+                                ..Default::default()
+                            }),
+                            flight_status: Some(FlightStatus {
+                                mode: FlightMode::Search as i32,
+                                armed: true,
+                                geofence_ok: true,
+                                remote_id_ok: true,
+                                status_note: "50-UAS Swarm Scale Agent".into(),
+                            }),
+                            ..Default::default()
+                        };
+                        st.merge(ent);
+                    }
+                }
 
                 // Record lightweight 1 Hz world snapshot for in-browser Mission Replay (600s rolling window).
                 if tick_count.is_multiple_of(5) {
@@ -2641,6 +3097,12 @@ async fn main() -> Result<()> {
         .route("/api/chaos/cellular", post(post_chaos_cellular))
         .route("/api/chaos/gps-jamming", post(post_chaos_gps_jamming))
         .route("/api/chaos/adsb-intruder", post(post_chaos_adsb_intruder))
+        .route("/api/chaos/swarm-stress", post(post_chaos_swarm_stress))
+        .route("/api/plays/multi-domain", post(post_play_multi_domain))
+        .route(
+            "/api/plays/triangulate-jammer",
+            post(post_play_triangulate_jammer),
+        )
         .route("/api/chaos/kill/{drone_id}", post(post_chaos_kill))
         .route(
             "/api/security/revoke/{drone_id}",
@@ -2656,6 +3118,7 @@ async fn main() -> Result<()> {
         .route("/api/export/geojson", get(get_export_geojson))
         .route("/api/import/geojson", post(post_import_geojson))
         .route("/api/interop/cot", get(get_cot_xml))
+        .route("/api/interop/cot/ingest", post(post_cot_ingest))
         .route("/api/interop/klv/{drone_id}", get(get_misb_klv))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())

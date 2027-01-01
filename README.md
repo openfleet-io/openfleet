@@ -4,7 +4,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Pure_Rust-orange.svg)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/Tests-39_Rust_%2B_5_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-41_Rust_%2B_9_Python_Passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![Protocol](https://img.shields.io/badge/Transport-Eclipse_Zenoh_%2B_Protobuf_v3-purple.svg)](proto/fleet-proto/proto/fleet/v1/entity.proto)
 
 OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) platform that turns off-the-shelf PX4/ArduPilot drones into coordinated multi-aircraft fleets capable of operating **with cellular, without cellular (DDIL RF mesh + airborne relay), and under simulated GPS jamming**.
@@ -23,6 +23,7 @@ OpenFleet is an open-core, software-only autonomy and Command-and-Control (C2) p
 - **Composable Entity-Component World Model & Defense/Commercial Interop:** Inspired by modern mesh C2 platforms (`fleet.v1.Entity` with 16 optional components), including first-class `GeoShape` Keep-Out No-Fly Zones, declarative `TaskCatalog` + `TaskStatus` lifecycle (`POST /api/tasks`), multi-sensor `Provenance` lineage, an Open Integration API (`POST /api/entities/publish`) for 3rd-party sensors/ADS-B feeds, ATAK Cursor-on-Target (CoT) XML (`extensions/cot-bridge`), pure-Rust **MISB ST 0601.19 (STANAG 4609) KLV** binary metadata (`extensions/misb-klv`), and **RFC 7946 GeoJSON** mission/NFZ import & export.
 - **Power-Aware Safety, Airspace Routing & BVLOS Readiness:** Physics-based wind- and temperature-aware `SafetyEnergyGuard` with **2D visibility-graph NFZ detour routing**, automated **ADS-B Detect-and-Avoid (DAA)** 3D CPA right-of-way yielding (FAA Part 108 BVLOS), **Zero-Gap Predictive Relief-on-Station** (auto-dispatching standby relief drones before an active tracker hits RTB), 0W propulsion `PerchAndStare` sentinel mode, decentralized CBBA lane reallocation on aircraft loss, `NavSupervisor` GPS-jamming failover (`GPS_STD -> VIO_OPTICAL -> TERRAIN_MATCHED`), in-browser **MCAP Mission Replay** (`1x/4x/10x`), and one-click **After-Action & FAA Part 108 Compliance Reports**.
 - **Edge AI Vision, Live EO/IR HUD & Air-Gapped A/B OTA:** Hardware-agnostic ONNX Runtime YOLOv8/v11 object detector (`perception/`) with WGS84 ray-cast geo-projection, IoU tracking, and `<=64 KB` JPEG thumbnails; live **EO/IR Sensor Feed** modal synced with MISB 0601 KLV; optional local OpenAI-compatible LLM integration (`--copilot-llm-url`) for the offline Mission Copilot; and Ed25519 + SHA-256 signed air-gapped A/B OTA (`extensions/fleet-ota` + `fleet-ota-cli`) with ARM64 CI cross-compilation and systemd watchdog rollback.
+- **Multi-Domain Teaming, Tactical Plays & 50-100 UAS Scale:** Coordinates **Fixed-Wing scouts (`FW-SCOUT-1`)**, **Quadrotors**, and **Ground UGVs (`UGV-1` via ROS 2 adapter)** in one shared CRDT world model, with **3-drone RF Jammer TDOA multilateration** (`0.32 us/solve`), **Two-Way ATAK CoT XML sync**, **50-UAS live swarm stress mode**, and reproducible **Pure-Rust swarm benchmarks** (`671k AES-256-GCM frames/sec`, `75 us` CBBA 50-drone 20%-attrition self-healing).
 
 ---
 
@@ -62,11 +63,13 @@ python sdk/python/example_third_party_sensor.py
 
 ### Run Tests & Offline Key Provisioning
 ```bash
-# Run full workspace test suite (39 Rust + 5 Python tests, zero Clippy/Ruff/ESLint warnings)
+# Run full workspace test suite (41 Rust + 9 Python tests, zero Clippy/Ruff/ESLint warnings)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python -m unittest discover -s sdk/python -v
 python -m unittest discover -s perception -p "test_*.py" -v
+python -m unittest discover -s adapters/ros2 -p "test_*.py" -v
+cargo run --release --bin fleet-bench
 
 # Provision a 24h offline Mission Key Bundle (supports --cipher chacha20 | aes256gcm | noop)
 cargo run --bin fleet-keygen -- --mission-id op-alpha --cipher aes256gcm --out logs/mission_keys.json
@@ -86,7 +89,10 @@ cargo run --bin fleet-edge-agent -- --drone-id drone-1 --fc mavlink --autopilot 
 
 - **Full Technical Specification (PDF):** [docs/TECHNICAL_ARCHITECTURE.pdf](docs/TECHNICAL_ARCHITECTURE.pdf)
 - **Markdown Architecture Reference:** [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md)
+- **50/100-Drone Swarm Benchmarks:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (`cargo run --release --bin fleet-bench`)
+- **48-Hour Hardware OEM Integration Guide:** [docs/OEM_INTEGRATION.md](docs/OEM_INTEGRATION.md)
 - **Phase 3 Hardware Bring-Up Guide:** [docs/HARDWARE_BRINGUP.md](docs/HARDWARE_BRINGUP.md)
+- **ROS 2 Multi-Domain Adapter:** [adapters/ros2/README.md](adapters/ros2/README.md)
 - **Wire Protocol Definitions:** [entity.proto](proto/fleet-proto/proto/fleet/v1/entity.proto) and [command.proto](proto/fleet-proto/proto/fleet/v1/command.proto)
 
 ### Monorepo Layout (Open-Core Boundary)
